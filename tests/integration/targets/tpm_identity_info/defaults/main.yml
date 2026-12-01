@@ -1,0 +1,23 @@
+---
+# Default variables for tpm_identity_info integration tests
+tpm_identity_info_resource_suffix: "{{ lookup('password', '/dev/null', chars='ascii_letters,digits', length=8) }}"
+tpm_identity_info_test_name: "ansible-tpm-info-{{ tpm_identity_info_resource_suffix }}"
+
+tpm_identity_info_metadata:
+  team: ansible-integration
+  resource_suffix: "{{ tpm_identity_info_resource_suffix }}"
+  test: tpm-identity-info
+
+# Pre-computed RSA 2048 PKIX PEM fixture
+tpm_identity_info_fixture_pem: |
+  -----BEGIN PUBLIC KEY-----
+  MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuwhOJC7qSavaeXH31o5L
+  LNbZ+q8QPjGHGOw5au2hKXNAAFlxD4s6cxZ93icA14CmJAAMrfdsh5b2ljnKnaH2
+  kNCQ8vnlhHGKco3N96bMPPoOmZN0juoRY87/3XHCW47e7Bxa1qjyzQeiP8AZX/8y
+  MKzp6Z/hpVKdSpASXikGwap9q8mnZNlxM8ZlJxHfm/2258h58I7aEjiV7JE30rD2
+  o7VnwsAM3m0Eo8VGXybZBlm6rijgHq6IV9uhomK9wtrKz+ENY8faJz+bcY0unhut
+  valGWqA89jWsWbvb7ZB2Mw6RRGulTK0fNOWQaPwsPbQcaCITtrFj9AT/sMkZIUqn
+  EwIDAQAB
+  -----END PUBLIC KEY-----
+
+tpm_identity_info_expected_id: "sha256-dbf62239ad357dab053d7f9e368eae133f33fdc1e0e774953961d03f0632d32a"

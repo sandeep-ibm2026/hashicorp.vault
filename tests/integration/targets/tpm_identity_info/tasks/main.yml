@@ -1,0 +1,172 @@
+---
+# Integration tests for tpm_identity_info (read-only TPM identity lookup)
+- name: Run tpm_identity_info integration tests
+  collections:
+    - hashicorp.vault
+  module_defaults:
+    group/hashicorp.vault.vault:
+      url: "{{ vault_url }}"
+      namespace: "{{ vault_namespace }}"
+      auth_method: token
+      token: "{{ vault_token_from_setup_auth_token }}"
+  block:
+    # 1. Heartbeat check: verify Vault Enterprise and TPM identity API availability
+    - name: Check Vault health and enterprise availability (GET /v1/sys/health)
+      ansible.builtin.uri:
+        url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/health?sealedcode=299&standbycode=299"
+        method: GET
+        status_code: [200, 299]
+        return_content: true
+      register: vault_health_check
+      ignore_errors: true
+
+    - name: Report skipped tests when Vault Enterprise is unavailable
+      ansible.builtin.debug:
+        msg: >-
+          Skipping tpm_identity_info integration tests: Vault Enterprise >= 2.2.0 required.
+          Server returned enterprise={{ vault_health_check.json.enterprise | default(false) }}
+          version={{ vault_health_check.json.version | default('unknown') }}.
+      when: >-
+        vault_health_check is failed or
+        not (vault_health_check.json.enterprise | default(false))
+
+    - name: Exercise tpm_identity_info module
+      when: >-
+        not (vault_health_check is failed) and
+        (vault_health_check.json.enterprise | default(false))
+      block:
+        # Contract probe T-15: sys/health returns version and enterprise
+        - name: Assert Contract T-15 (sys/health returns enterprise and version)
+          ansible.builtin.assert:
+            that:
+              - vault_health_check.json.version is defined
+              - vault_health_check.json.enterprise is defined
+              - vault_health_check.json.enterprise == true
+
+        # Contract probe T-9: GET missing TPM record returns HTTP 404
+        - name: Assert Contract T-9 (GET missing TPM record returns 404)
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpm/name/missing-probe-{{ tpm_identity_info_resource_suffix }}"
+            method: GET
+            headers:
+              X-Vault-Token: "{{ vault_token_from_setup_auth_token }}"
+              X-Vault-Namespace: "{{ vault_namespace }}"
+            status_code: [404]
+          register: tpm_missing_probe
+
+        - name: Assert probe returned 404
+          ansible.builtin.assert:
+            that:
+              - tpm_missing_probe.status == 404
+
+        # Seed a test TPM identity record via Vault API (no hardware needed)
+        - name: Seed TPM record for info queries (POST /v1/identity/tpm)
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpm"
+            method: POST
+            headers:
+              X-Vault-Token: "{{ vault_token_from_setup_auth_token }}"
+              X-Vault-Namespace: "{{ vault_namespace }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_info_test_name }}"
+              tpm_ek_public_key: "{{ tpm_identity_info_fixture_pem }}"
+              metadata: "{{ tpm_identity_info_metadata }}"
+            status_code: [200]
+            return_content: true
+          register: seed_tpm_res
+
+        - name: Set fact for seeded TPM ID
+          ansible.builtin.set_fact:
+            seeded_tpm_id: "{{ seed_tpm_res.json.data.id }}"
+
+        - name: Assert seeded TPM ID matches expected ID
+          ansible.builtin.assert:
+            that:
+              - seeded_tpm_id == tpm_identity_info_expected_id
+
+        # Test: Query by name
+        - name: Query TPM identity by name
+          hashicorp.vault.tpm_identity_info:
+            name: "{{ tpm_identity_info_test_name }}"
+          register: tpm_info_by_name
+
+        - name: Assert query by name result
+          ansible.builtin.assert:
+            that:
+              - tpm_info_by_name is not changed
+              - tpm_info_by_name.found == true
+              - tpm_info_by_name.name == tpm_identity_info_test_name
+              - tpm_info_by_name.tpm_id == tpm_identity_info_expected_id
+              - tpm_info_by_name.disabled == false
+              - tpm_info_by_name.metadata.team == "ansible-integration"
+              - tpm_info_by_name.metadata.test == "tpm-identity-info"
+
+        # Test: Query by TPM ID
+        - name: Query TPM identity by tpm_id
+          hashicorp.vault.tpm_identity_info:
+            tpm_id: "{{ seeded_tpm_id }}"
+          register: tpm_info_by_id
+
+        - name: Assert query by ID result
+          ansible.builtin.assert:
+            that:
+              - tpm_info_by_id is not changed
+              - tpm_info_by_id.found == true
+              - tpm_info_by_id.name == tpm_identity_info_test_name
+              - tpm_info_by_id.tpm_id == seeded_tpm_id
+              - tpm_info_by_id.disabled == false
+
+        # Test: tpm_id precedence over name
+        - name: Query with both name (bogus) and tpm_id (real)
+          hashicorp.vault.tpm_identity_info:
+            name: "nonexistent-bogus-name-{{ tpm_identity_info_resource_suffix }}"
+            tpm_id: "{{ seeded_tpm_id }}"
+          register: tpm_info_precedence
+
+        - name: Assert tpm_id took precedence
+          ansible.builtin.assert:
+            that:
+              - tpm_info_precedence is not changed
+              - tpm_info_precedence.found == true
+              - tpm_info_precedence.name == tpm_identity_info_test_name
+              - tpm_info_precedence.tpm_id == seeded_tpm_id
+
+        # Test: Query non-existent record by name
+        - name: Query non-existent TPM identity by name
+          hashicorp.vault.tpm_identity_info:
+            name: "missing-host-{{ tpm_identity_info_resource_suffix }}"
+          register: tpm_info_missing
+
+        - name: Assert non-existent query result
+          ansible.builtin.assert:
+            that:
+              - tpm_info_missing is not changed
+              - tpm_info_missing.found == false
+              - tpm_info_missing.disabled | default(false) == false
+
+        # Test: Query in check mode
+        - name: Query TPM identity in check mode
+          hashicorp.vault.tpm_identity_info:
+            name: "{{ tpm_identity_info_test_name }}"
+          register: tpm_info_check
+          check_mode: true
+
+        - name: Assert check mode result
+          ansible.builtin.assert:
+            that:
+              - tpm_info_check is not changed
+              - tpm_info_check.found == true
+              - tpm_info_check.tpm_id == tpm_identity_info_expected_id
+
+      always:
+        - name: Clean up seeded TPM record by ID
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpm/id/{{ seeded_tpm_id }}"
+            method: DELETE
+            headers:
+              X-Vault-Token: "{{ vault_token_from_setup_auth_token }}"
+              X-Vault-Namespace: "{{ vault_namespace }}"
+            status_code: [200, 204, 404]
+          when: seeded_tpm_id is defined
+          ignore_errors: true
