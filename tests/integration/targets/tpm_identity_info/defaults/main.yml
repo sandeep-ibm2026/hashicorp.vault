@@ -1,6 +1,6 @@
 ---
 # Default variables for tpm_identity_info integration tests
-tpm_identity_info_resource_suffix: "{{ lookup('password', '/dev/null', chars='ascii_letters,digits', length=8) }}"
+tpm_identity_info_resource_suffix: "{{ vault_resource_suffix | default('tpm01') }}"
 tpm_identity_info_test_name: "ansible-tpm-info-{{ tpm_identity_info_resource_suffix }}"
 
 tpm_identity_info_metadata:

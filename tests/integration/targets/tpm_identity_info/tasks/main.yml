@@ -35,6 +35,11 @@
         not (vault_health_check is failed) and
         (vault_health_check.json.enterprise | default(false))
       block:
+        - name: Set stable vault_resource_suffix for this test run
+          ansible.builtin.set_fact:
+            vault_resource_suffix: "{{ lookup('password', '/dev/null', chars='ascii_letters,digits', length=8) }}"
+          when: vault_resource_suffix is not defined
+
         # Contract probe T-15: sys/health returns version and enterprise
         - name: Assert Contract T-15 (sys/health returns enterprise and version)
           ansible.builtin.assert:
