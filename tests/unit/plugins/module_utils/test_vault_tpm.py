@@ -185,8 +185,26 @@ def test_check_vault_version_request(tpm_client, authenticated_client):
     tpm_client.check_vault_version()
 
     authenticated_client._make_request.assert_called_once_with(
-        "GET", "v1/sys/health", params={"sealedcode": 299, "standbycode": 299}
+        "GET",
+        "v1/sys/health",
+        params={"sealedcode": 299, "standbycode": 299},
+        headers={"X-Vault-Namespace": "root"},
     )
+
+
+def test_check_vault_version_overrides_a_child_namespace_header(vault_config):
+    """sys/health is served only in the root namespace, so the request must not carry the client's namespace."""
+    client = VaultClient(vault_address=vault_config["addr"], vault_namespace="admin/team-a")
+    response = MagicMock(content=b"x")
+    response.json.return_value = {"enterprise": True, "version": "2.2.0+ent"}
+    client.session.request = MagicMock(return_value=response)
+
+    client.tpm.check_vault_version()
+
+    assert client.session.headers["X-Vault-Namespace"] == "admin/team-a"
+    _, kwargs = client.session.request.call_args
+    assert kwargs["headers"] == {"X-Vault-Namespace": "root"}
+    assert client.session.request.call_args.args[:2] == ("GET", f"{vault_config['addr']}/v1/sys/health")
 
 
 def test_check_vault_version_custom_minimum(tpm_client, authenticated_client):

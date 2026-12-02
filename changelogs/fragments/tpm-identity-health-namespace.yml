@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - module_utils - ``VaultTpm.check_vault_version()`` now sends ``X-Vault-Namespace`` as ``root`` on the ``sys/health``
+    request. Vault serves that endpoint only in the root namespace and answered 404 for modules run in a child namespace.
