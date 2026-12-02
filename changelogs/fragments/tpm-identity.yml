@@ -1,0 +1,4 @@
+---
+minor_changes:
+  - tpm_identity - Add new module to enroll HashiCorp Vault Enterprise TPM identities from an endorsement key PEM.
+    The TPM ID, computed from the key, is the only idempotency key.
