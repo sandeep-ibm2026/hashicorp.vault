@@ -74,6 +74,11 @@ Name | Description
 [hashicorp.vault.vault_namespace](https://github.com/ansible-collections/hashicorp.vault/blob/main/plugins/modules/vault_namespace.py)|Manage HashiCorp Vault Enterprise namespaces
 [hashicorp.vault.vault_namespace_info](https://github.com/ansible-collections/hashicorp.vault/blob/main/plugins/modules/vault_namespace_info.py)|List and read HashiCorp Vault Enterprise namespaces
 
+#### TPM (Hardware-based Host Identity)
+Name | Description
+--- | ---
+[hashicorp.vault.tpm_identity_info](https://github.com/ansible-collections/hashicorp.vault/blob/main/plugins/modules/tpm_identity_info.py)|Retrieve information about HashiCorp Vault Enterprise TPM identities
+
 ### Event source plugins (Event-Driven Ansible)
 Name | Description
 --- | ---
