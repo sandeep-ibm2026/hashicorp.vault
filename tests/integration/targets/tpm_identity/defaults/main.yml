@@ -1,0 +1,47 @@
+---
+# Default variables for tpm_identity integration tests
+tpm_identity_resource_suffix: "{{ vault_resource_suffix | default('tpm01') }}"
+tpm_identity_name: "ansible-tpm-{{ tpm_identity_resource_suffix }}"
+tpm_identity_alias_name: "ansible-tpm-alias-{{ tpm_identity_resource_suffix }}"
+tpm_identity_api: "{{ vault_url | regex_replace('/+$', '') }}/v1/identity/tpm"
+tpm_identity_health_url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/health?sealedcode=299&standbycode=299"
+
+# Two EC P-256 PKIX public keys. The expected ids were computed with openssl, not with the collection code:
+#   openssl pkey -pubin -in key.pem -outform DER | openssl dgst -sha256
+tpm_identity_pem_a: |
+  -----BEGIN PUBLIC KEY-----
+  MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbljL+woAGavENwDmwqBCjyBQBFdZ
+  QYEEy+esAW7NxbuilSoJM7S1mg4SX3Yb9kHLY61OX05vuN43y49Z3+50rw==
+  -----END PUBLIC KEY-----
+
+tpm_identity_id_a: "sha256-b5f4822a742f2a8d9f996cccb4731b1e3baa45523d2241d456709460f4eab1a1"
+
+tpm_identity_pem_b: |
+  -----BEGIN PUBLIC KEY-----
+  MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJs/B8gEEN/FDCFCfzAHT0FzrAGsK
+  HGU8Rz1iZH226exefp4YQnvt/W9HNakcIrI3DHJW8EolAK/OIOrwrp1MJw==
+  -----END PUBLIC KEY-----
+
+tpm_identity_id_b: "sha256-78afc3aa733ca83aee380ddc9e3ad7125d8aaea3900cd956b9bc4ea5727b1478"
+
+# Whitespace variants of key B, as they come from CLI stdout, Windows files and templates.
+# Double-quoted so that YAML turns the escapes into real characters before Jinja sees them.
+tpm_identity_pem_variants:
+  trimmed: "{{ tpm_identity_pem_b | trim }}"
+  crlf: "{{ tpm_identity_pem_b | replace('\n', '\r\n') }}"
+  leading_whitespace: "{{ '  \n' ~ tpm_identity_pem_b }}"
+
+tpm_identity_policy_name: "tpm-identity-ro-{{ tpm_identity_resource_suffix }}"
+tpm_identity_child_ns: "tpm-ns-{{ tpm_identity_resource_suffix }}"
+
+# One bad value per Vault metadata rule.
+tpm_identity_invalid_metadata:
+  too_many_pairs: "{{ dict(range(70) | map('string') | zip(range(70) | map('string'))) }}"
+  invalid_key_characters:
+    "bad key!": value
+  value_too_long:
+    key: "{{ 'v' * 600 }}"
+  key_too_long:
+    "{{ 'k' * 200 }}": value
+  blank_key:
+    "": value

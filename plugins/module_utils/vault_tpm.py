@@ -125,7 +125,8 @@ class VaultTpm:
         Check that the server is Vault Enterprise at or above a minimum version via GET /sys/health.
 
         The request sets ``sealedcode`` and ``standbycode`` so that a sealed or standby node still returns its
-        payload with a success status. The endpoint does not need a token.
+        payload with a success status. The endpoint does not need a token. It exists only in the root namespace
+        (inside a child namespace Vault answers 404), so the request overrides the client's namespace header.
 
         Args:
             min_version (str): The minimum required version.
@@ -133,7 +134,12 @@ class VaultTpm:
         Raises:
             VaultApiError: If the server is not Vault Enterprise or its version is lower than ``min_version``.
         """
-        response = self._client._make_request("GET", "v1/sys/health", params={"sealedcode": 299, "standbycode": 299})
+        response = self._client._make_request(
+            "GET",
+            "v1/sys/health",
+            params={"sealedcode": 299, "standbycode": 299},
+            headers={"X-Vault-Namespace": "root"},
+        )
         version = str(response.get("version") or "")
         enterprise = bool(response.get("enterprise"))
 

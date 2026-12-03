@@ -22,6 +22,7 @@ action_groups:
     - kv2_secret_info
     - pki_certificate
     - pki_certificate_info
+    - tpm_identity
     - tpm_identity_info
     - vault_namespace
     - vault_namespace_info
