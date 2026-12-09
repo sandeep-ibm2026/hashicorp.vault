@@ -1,4 +1,6 @@
 ---
 minor_changes:
   - tpm_identity - Add new module to enroll HashiCorp Vault Enterprise TPM identities from an endorsement key PEM.
-    The TPM ID, computed from the key, is the only idempotency key.
+    By default the module sends a plain create request, so Vault rejects an endorsement key that is already
+    registered (for example on a cloned VM). Set ``update=true`` to update the name and metadata of an existing
+    TPM identity.

@@ -16,27 +16,43 @@ author:
   - Sandeep Srivastava (@sandeep_srivastava)
 description:
   - Enroll a host's TPM Endorsement Key (EK) as a TPM identity via the C(/identity/tpm) API.
-  - The idempotency key is the TPM ID, which is derived from the EK (V(sha256-) followed by the hex SHA-256 of the DER
-    encoded public key). The module computes it from O(ek_pem) and looks the record up by that ID.
-    The O(name) is never used to decide whether the TPM is already enrolled.
-  - If a record with the same TPM ID already exists, nothing is changed, even if it is stored under a different name,
-    with different metadata, or is disabled.
-  - If the O(name) is already used by a TPM with a different EK, the module fails and changes nothing.
+  - By default (O(update=false)) the module sends a plain create request and Vault decides the outcome.
+    Vault deliberately rejects a create request for an EK that is already registered, so that a cloned VM
+    that still presents the original TPM's EK is not mistaken for an enrolled host.
+    In that case the module fails and changes nothing.
+  - The same happens if the O(name) is already used by a TPM with a different EK.
+  - With O(update=true) the module updates an existing TPM identity. It computes the TPM ID from O(ek_pem)
+    (V(sha256-) followed by the hex SHA-256 of the DER encoded public key) and, if a record with that ID exists,
+    updates its name and metadata. If no record exists it is enrolled as usual.
+  - The EK of a TPM identity can never be changed.
   - For read-only operations, use M(hashicorp.vault.tpm_identity_info).
   - Requires Vault Enterprise 2.2.0 or later. Open Source Vault does not support TPM identities.
 options:
   name:
     description:
       - Name of the TPM identity in Vault, normally the host name.
-      - It is used only when a new TPM identity is created. It is not the idempotency key.
+      - Vault rejects a name that is already used by a TPM with a different EK.
+      - With O(update=true) and an existing TPM identity, the stored name is changed to this value.
     type: str
     required: true
   state:
     description:
-      - V(present) enrolls the TPM identity if no record with the TPM ID of O(ek_pem) exists.
+      - V(present) enrolls the TPM identity.
     type: str
     choices: [present]
     default: present
+  update:
+    description:
+      - Whether an already registered TPM identity may be updated.
+      - When V(false), a TPM whose EK is already registered is an error. Use this to detect a cloned VM or an
+        unintended second enrollment.
+      - When V(true), the TPM ID is computed from O(ek_pem). If a TPM identity with that ID exists, its name and
+        metadata are updated to the given values, and nothing is changed if they already match.
+        If none exists, the TPM is enrolled.
+      - With V(false), a request whose O(name) and EK both match an existing record is accepted by Vault and
+        updates that record.
+    type: bool
+    default: false
   ek_pem:
     description:
       - The Endorsement Key public key as a PKIX V(PUBLIC KEY) PEM block, for example the output of
@@ -47,9 +63,10 @@ options:
     required: true
   metadata:
     description:
-      - Key-value pairs stored with the TPM identity when it is created.
+      - Key-value pairs stored with the TPM identity.
       - All values must be strings.
-      - Metadata is not changed on an existing TPM identity.
+      - Vault replaces the stored metadata with this value when an existing TPM identity is updated.
+      - If it is not given, the stored metadata is left as it is.
     type: dict
 extends_documentation_fragment:
   - hashicorp.vault.vault_auth.modules
@@ -60,7 +77,7 @@ notes:
 '''
 
 EXAMPLES = r'''
-- name: Enroll a host using an EK saved from the Vault CLI or a CMDB
+- name: Enroll a host using an EK saved from the Vault CLI or a CMDB (fails if the EK is already registered)
   hashicorp.vault.tpm_identity:
     url: "https://vault.example.com:8200"
     token: "{{ vault_token }}"
@@ -69,6 +86,17 @@ EXAMPLES = r'''
     metadata:
       env: production
       team: platform
+  delegate_to: localhost
+
+- name: Update the name and metadata of an already registered TPM identity
+  hashicorp.vault.tpm_identity:
+    url: "https://vault.example.com:8200"
+    token: "{{ vault_token }}"
+    name: "{{ inventory_hostname }}"
+    ek_pem: "{{ lookup('ansible.builtin.file', 'ek/' ~ inventory_hostname ~ '.pem') }}"
+    metadata:
+      env: staging
+    update: true
   delegate_to: localhost
 
 - name: Preview the enrollment without changing Vault
@@ -100,9 +128,7 @@ msg:
   type: str
   sample: "TPM identity 'web-1.example.com' enrolled successfully"
 name:
-  description:
-    - The name stored in Vault for this TPM ID.
-    - It can differ from O(name) when the TPM was enrolled earlier under another name.
+  description: The name stored in Vault for this TPM ID.
   returned: always
   type: str
   sample: "web-1.example.com"
@@ -151,12 +177,40 @@ def _outputs(tpm_id, record, registered=True):
 
 
 def _fail_name_in_use(module, name):
+    module.fail_json(msg=f"TPM identity name {name!r} is already used by a TPM with a different endorsement key.")
+
+
+def _fail_already_registered(module, tpm_id, existing=None):
+    stored = f" as {existing.get('name')!r}" if existing else ""
     module.fail_json(
         msg=(
-            f"TPM identity {name!r} already exists with a different endorsement key. "
-            "Set force_reenroll: true to replace it."
-        )
+            f"The endorsement key is already registered{stored} (TPM ID {tpm_id}). "
+            "If this is the same host, set update: true to update it. "
+            "Otherwise the host may be a clone that still uses the original TPM."
+        ),
+        tpm_id=tpm_id,
     )
+
+
+def _send(module, client, tpm_id, update_existing):
+    """POST /identity/tpm, with the TPM ID in the body only when an existing record is being updated."""
+    try:
+        return client.tpm.register_tpm(
+            module.params["ek_pem"],
+            name=module.params["name"],
+            metadata=module.params.get("metadata"),
+            tpm_id=tpm_id if update_existing else None,
+        )
+    except VaultSecretNotFoundError:
+        module.fail_json(msg=_NOT_ENTERPRISE)
+    except VaultPermissionError:
+        raise
+    except VaultApiError as e:
+        if _ALREADY_EXISTS in str(e):
+            _fail_already_registered(module, tpm_id)
+        if _EK_CANNOT_BE_UPDATED in str(e):
+            _fail_name_in_use(module, module.params["name"])
+        raise
 
 
 def _check_metadata(module):
@@ -166,32 +220,9 @@ def _check_metadata(module):
             module.fail_json(msg=f"metadata values must be strings, but {key!r} is {type(value).__name__}")
 
 
-def ensure_tpm_present(module: AnsibleModule, client) -> None:
+def _enroll(module, client, tpm_id):
     name = module.params["name"]
-    ek_pem = module.params["ek_pem"]
     metadata = module.params.get("metadata")
-
-    _check_metadata(module)
-    try:
-        tpm_id = compute_tpm_id(ek_pem)
-    except (TypeError, ValueError) as e:
-        module.fail_json(msg=f"Invalid ek_pem: {e}")
-
-    client.tpm.check_vault_version()
-
-    # The TPM ID is the only idempotency key: a record with this ID means the TPM is enrolled.
-    existing = client.tpm.read_tpm_by_id(tpm_id)
-    if existing:
-        module.exit_json(
-            changed=False,
-            msg=f"TPM identity already enrolled as {existing.get('name')!r}",
-            **_outputs(tpm_id, existing),
-        )
-
-    # No record has this ID. The name is read only to report a clash with another TPM before any write.
-    # It never decides whether the TPM is enrolled.
-    if client.tpm.read_tpm(name):
-        _fail_name_in_use(module, name)
 
     if module.check_mode:
         module.exit_json(
@@ -200,32 +231,82 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
             **_outputs(tpm_id, {"name": name, "metadata": metadata}, registered=False),
         )
 
-    try:
-        response = client.tpm.register_tpm(ek_pem, name=name, metadata=metadata)
-    except VaultSecretNotFoundError:
-        module.fail_json(msg=_NOT_ENTERPRISE)
-    except VaultPermissionError:
-        raise
-    except VaultApiError as e:
-        if _ALREADY_EXISTS in str(e):
-            # Same EK enrolled under another name, or another run enrolled it after the read above.
-            existing = client.tpm.read_tpm_by_id(tpm_id)
-            if not existing:
-                module.fail_json(msg=f"Vault reports TPM {tpm_id} exists, but it could not be read back")
-            module.exit_json(
-                changed=False,
-                msg=f"TPM identity already enrolled as {existing.get('name')!r}",
-                **_outputs(tpm_id, existing),
-            )
-        if _EK_CANNOT_BE_UPDATED in str(e):
-            # Another run enrolled this name with a different EK after the read above.
-            _fail_name_in_use(module, name)
-        raise
-
+    response = _send(module, client, tpm_id, update_existing=False)
     module.exit_json(
         changed=True,
         msg=f"TPM identity {name!r} enrolled successfully",
         **_outputs(tpm_id, (response or {}).get("data") or {}, registered=True),
+    )
+
+
+def _preview_create(module, client, tpm_id):
+    """Check mode with update=false: read what Vault would reject, since nothing is written."""
+    name = module.params["name"]
+    existing = client.tpm.read_tpm_by_id(tpm_id)
+    if existing and existing.get("name") != name:
+        _fail_already_registered(module, tpm_id, existing)
+    if not existing and client.tpm.read_tpm(name):
+        _fail_name_in_use(module, name)
+    return existing
+
+
+def ensure_tpm_present(module: AnsibleModule, client) -> None:
+    name = module.params["name"]
+    metadata = module.params.get("metadata")
+    update = module.params["update"]
+
+    _check_metadata(module)
+    try:
+        tpm_id = compute_tpm_id(module.params["ek_pem"])
+    except (TypeError, ValueError) as e:
+        module.fail_json(msg=f"Invalid ek_pem: {e}")
+
+    client.tpm.check_vault_version()
+
+    if not update:
+        # A plain create request. Vault rejects a registered EK or a name used by another TPM, and so does the module.
+        # In check mode nothing is sent, so the same cases are read instead.
+        if module.check_mode and _preview_create(module, client, tpm_id):
+            module.exit_json(
+                changed=True,
+                msg=f"Would have updated TPM identity {name!r} if not in check mode.",
+                **_outputs(tpm_id, {"name": name, "metadata": metadata}),
+            )
+        _enroll(module, client, tpm_id)
+
+    existing = client.tpm.read_tpm_by_id(tpm_id)
+    if not existing:
+        if module.check_mode and client.tpm.read_tpm(name):
+            _fail_name_in_use(module, name)
+        _enroll(module, client, tpm_id)
+
+    # Only the fields the user gave are compared, because Vault leaves the others as they are.
+    if existing.get("name") == name and (metadata is None or (existing.get("metadata") or {}) == metadata):
+        module.exit_json(
+            changed=False,
+            msg=f"TPM identity {name!r} is already up to date",
+            **_outputs(tpm_id, existing),
+        )
+
+    if module.check_mode:
+        module.exit_json(
+            changed=True,
+            msg=f"Would have updated TPM identity {name!r} if not in check mode.",
+            **_outputs(
+                tpm_id,
+                {
+                    "name": name,
+                    "metadata": existing.get("metadata") if metadata is None else metadata,
+                    "disabled": existing.get("disabled", False),
+                },
+            ),
+        )
+
+    response = _send(module, client, tpm_id, update_existing=True)
+    module.exit_json(
+        changed=True,
+        msg=f"TPM identity {name!r} updated successfully",
+        **_outputs(tpm_id, (response or {}).get("data") or {}),
     )
 
 
@@ -235,6 +316,7 @@ def main():
         dict(
             name=dict(type="str", required=True),
             state=dict(type="str", choices=["present"], default="present"),
+            update=dict(type="bool", default=False),
             ek_pem=dict(type="str", required=True),
             metadata=dict(type="dict"),
         )

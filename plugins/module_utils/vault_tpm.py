@@ -153,9 +153,18 @@ class VaultTpm:
                 f"This module requires Vault Enterprise >= {min_version}. Found: {version or 'unknown'}."
             )
 
-    def register_tpm(self, ek_pem: str, name: Optional[str] = None, metadata: Optional[Dict[str, str]] = None) -> dict:
+    def register_tpm(
+        self,
+        ek_pem: str,
+        name: Optional[str] = None,
+        metadata: Optional[Dict[str, str]] = None,
+        tpm_id: Optional[str] = None,
+    ) -> dict:
         """
-        Enroll a TPM identity via POST /identity/tpm.
+        Enroll or update a TPM identity via POST /identity/tpm.
+
+        Without ``tpm_id``, Vault rejects the request if the endorsement key is already registered.
+        With ``tpm_id``, Vault updates that existing record instead. It fails if no such record exists.
 
         The name is optional. If it is not given, Vault generates one, which can be read from the response.
 
@@ -163,6 +172,7 @@ class VaultTpm:
             ek_pem (str): The endorsement key as a PEM public key.
             name (str, optional): The name of the TPM identity.
             metadata (dict, optional): Metadata key-value pairs to store with the TPM.
+            tpm_id (str, optional): The ID of an existing TPM identity to update.
 
         Returns:
             dict: The JSON response from Vault, with the TPM record under ``data``.
@@ -173,6 +183,8 @@ class VaultTpm:
         _check_metadata(metadata)
 
         body: Dict[str, Any] = {"tpm_ek_public_key": ek_pem}
+        if tpm_id is not None:
+            body["id"] = tpm_id
         if name is not None:
             body["name"] = name
         if metadata is not None:

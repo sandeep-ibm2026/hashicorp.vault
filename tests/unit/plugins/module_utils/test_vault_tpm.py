@@ -258,6 +258,16 @@ def test_register_tpm_without_metadata(tpm_client, authenticated_client, vault_c
     )
 
 
+def test_register_tpm_with_id_updates_the_existing_record(tpm_client, authenticated_client, vault_config):
+    tpm_client.register_tpm(RSA_PEM, name=vault_config["tpm_name"], tpm_id="sha256-abc")
+
+    authenticated_client._make_request.assert_called_once_with(
+        "POST",
+        "v1/identity/tpm",
+        json={"id": "sha256-abc", "name": "host-1", "tpm_ek_public_key": RSA_PEM},
+    )
+
+
 def test_register_tpm_without_name_lets_vault_generate_one(tpm_client, authenticated_client):
     """Not everyone names their TPMs: the name is omitted from the body and Vault generates one."""
     authenticated_client._make_request.return_value = _tpm_data("generated-name")

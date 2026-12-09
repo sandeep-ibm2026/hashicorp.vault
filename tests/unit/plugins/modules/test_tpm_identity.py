@@ -69,6 +69,7 @@ def mock_module():
         "name": "host-1",
         "state": "present",
         "ek_pem": EK_PEM,
+        "update": False,
         "metadata": None,
     }
     module.check_mode = False
@@ -128,7 +129,7 @@ def test_enroll_new_tpm(mock_module, client):
 
     assert not failed
     client.tpm.check_vault_version.assert_called_once_with()
-    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata={"env": "prod"})
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata={"env": "prod"}, tpm_id=None)
     assert result["changed"] is True
     assert result["tpm_id"] == EK_ID
     assert result["registered"] is True
@@ -138,11 +139,14 @@ def test_enroll_new_tpm(mock_module, client):
     assert result["msg"] == "TPM identity 'host-1' enrolled successfully"
 
 
-def test_enroll_without_metadata(mock_module, client):
+def test_default_is_a_plain_create_without_any_read(mock_module, client):
+    # Vault decides the outcome, so nothing is read first and no id is sent.
     result, failed = _run(mock_module, client)
 
     assert not failed
-    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None)
+    client.tpm.read_tpm_by_id.assert_not_called()
+    client.tpm.read_tpm.assert_not_called()
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None, tpm_id=None)
     assert result["changed"] is True
     assert result["metadata"] == {}
 
@@ -160,70 +164,135 @@ def test_enroll_with_empty_response_reports_the_computed_id(mock_module, client,
     assert result["disabled"] is False
 
 
-def test_idempotency_key_is_tpm_id_not_name(mock_module, client):
-    # The record with this ID is stored under another name. It is found by ID, nothing is written,
-    # and the requested name is never read.
-    client.tpm.read_tpm_by_id.return_value = _record(name="old-name", metadata={"a": "b"})
+def test_registered_ek_fails_instead_of_reporting_ok(mock_module, client):
+    # A cloned VM presents the registered EK under a new name. This must not look like a healthy host.
+    client.tpm.register_tpm.side_effect = VaultApiError(f"API request failed: ['{ALREADY_EXISTS}']", 400, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already registered" in result["msg"]
+    assert "update: true" in result["msg"]
+    assert "clone" in result["msg"]
+    assert result["tpm_id"] == EK_ID
+    client.tpm.read_tpm_by_id.assert_not_called()
+    client.tpm.update_tpm.assert_not_called()
+
+
+def test_registered_ek_error_is_matched_on_text_not_status_code(mock_module, client):
+    client.tpm.register_tpm.side_effect = VaultApiError(f"API request failed: ['{ALREADY_EXISTS}']", 409, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already registered" in result["msg"]
+
+
+def test_name_used_by_another_ek_fails(mock_module, client):
+    client.tpm.register_tpm.side_effect = VaultApiError(
+        "API request failed: ['tpm_ek_public_key cannot be updated']", 400, []
+    )
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == "TPM identity name 'host-1' is already used by a TPM with a different endorsement key."
+
+
+def test_update_enrolls_when_no_record_exists(mock_module, client):
+    # Posting an id for an unregistered TPM is rejected by Vault, so the id is sent only for an existing record.
+    mock_module.params["update"] = True
 
     result, failed = _run(mock_module, client)
 
     assert not failed
     client.tpm.read_tpm_by_id.assert_called_once_with(EK_ID)
-    client.tpm.read_tpm.assert_not_called()
-    _no_writes(client)
-    assert result["changed"] is False
-    assert result["registered"] is True
-    assert result["tpm_id"] == EK_ID
-    assert result["name"] == "old-name"
-    assert result["metadata"] == {"a": "b"}
-    assert "old-name" in result["msg"]
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None, tpm_id=None)
+    assert result["changed"] is True
+    assert result["msg"] == "TPM identity 'host-1' enrolled successfully"
 
 
-def test_existing_record_keeps_metadata_and_disabled(mock_module, client):
-    # Changed metadata is not pushed, and a disabled record is left disabled.
-    mock_module.params["metadata"] = {"new": "value"}
-    client.tpm.read_tpm_by_id.return_value = _record(metadata={"old": "value"}, disabled=True)
+def test_update_existing_record_sends_the_id(mock_module, client):
+    mock_module.params["update"] = True
+    mock_module.params["metadata"] = {"env": "staging"}
+    client.tpm.read_tpm_by_id.return_value = _record(metadata={"env": "prod"})
+    client.tpm.register_tpm.return_value = {"data": _record(metadata={"env": "staging"})}
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata={"env": "staging"}, tpm_id=EK_ID)
+    assert result["changed"] is True
+    assert result["metadata"] == {"env": "staging"}
+    assert result["msg"] == "TPM identity 'host-1' updated successfully"
+
+
+def test_update_existing_record_renames(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record(name="old-name")
+    client.tpm.register_tpm.return_value = {"data": _record(name="host-1")}
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None, tpm_id=EK_ID)
+    assert result["changed"] is True
+    assert result["name"] == "host-1"
+
+
+def test_update_is_idempotent_when_nothing_differs(mock_module, client):
+    mock_module.params["update"] = True
+    mock_module.params["metadata"] = {"a": "b"}
+    client.tpm.read_tpm_by_id.return_value = _record(metadata={"a": "b"})
 
     result, failed = _run(mock_module, client)
 
     assert not failed
     _no_writes(client)
     assert result["changed"] is False
-    assert result["metadata"] == {"old": "value"}
+    assert result["registered"] is True
+    assert result["msg"] == "TPM identity 'host-1' is already up to date"
+
+
+def test_update_without_metadata_leaves_stored_metadata_alone(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record(metadata={"a": "b"}, disabled=True)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is False
+    assert result["metadata"] == {"a": "b"}
     assert result["disabled"] is True
 
 
-def test_existing_record_with_null_metadata_returns_empty_dict(mock_module, client):
+def test_update_with_null_stored_metadata_and_empty_desired_metadata_is_unchanged(mock_module, client):
+    mock_module.params["update"] = True
+    mock_module.params["metadata"] = {}
     record = _record()
     record["metadata"] = None
     client.tpm.read_tpm_by_id.return_value = record
 
-    result, _ = _run(mock_module, client)
+    result, failed = _run(mock_module, client)
 
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is False
     assert result["metadata"] == {}
 
 
-def test_name_used_by_another_ek_fails_without_write(mock_module, client):
-    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-other")
+def test_update_to_a_name_used_by_another_tpm_fails(mock_module, client):
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record(name="old-name")
+    client.tpm.register_tpm.side_effect = VaultApiError(
+        "API request failed: [\"tpm name 'host-1' is already in use\"]", 400, []
+    )
 
     result, failed = _run(mock_module, client)
 
     assert failed
-    client.tpm.read_tpm.assert_called_once_with("host-1")
-    _no_writes(client)
-    assert "force_reenroll: true" in result["msg"]
-    assert "'host-1'" in result["msg"]
-
-
-def test_name_used_by_another_ek_fails_in_check_mode(mock_module, client):
-    mock_module.check_mode = True
-    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-other")
-
-    result, failed = _run(mock_module, client)
-
-    assert failed
-    assert "force_reenroll: true" in result["msg"]
-    _no_writes(client)
+    assert result["msg"].startswith("Vault API error:")
 
 
 def test_check_mode_new_tpm_makes_no_write(mock_module, client):
@@ -243,7 +312,31 @@ def test_check_mode_new_tpm_makes_no_write(mock_module, client):
     assert result["msg"] == "Would have enrolled TPM identity 'host-1' if not in check mode."
 
 
-def test_check_mode_existing_tpm_is_unchanged(mock_module, client):
+def test_check_mode_registered_ek_under_another_name_fails(mock_module, client):
+    # Nothing is sent in check mode, so the case Vault would reject is read instead.
+    mock_module.check_mode = True
+    client.tpm.read_tpm_by_id.return_value = _record(name="original-host")
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already registered as 'original-host'" in result["msg"]
+    _no_writes(client)
+
+
+def test_check_mode_name_used_by_another_ek_fails(mock_module, client):
+    mock_module.check_mode = True
+    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-other")
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already used by a TPM with a different endorsement key" in result["msg"]
+    _no_writes(client)
+
+
+def test_check_mode_same_name_and_ek_is_reported_as_an_update(mock_module, client):
+    # Vault accepts a plain create when the name and the EK both match, and updates the record.
     mock_module.check_mode = True
     client.tpm.read_tpm_by_id.return_value = _record()
 
@@ -251,57 +344,73 @@ def test_check_mode_existing_tpm_is_unchanged(mock_module, client):
 
     assert not failed
     _no_writes(client)
-    assert result["changed"] is False
+    assert result["changed"] is True
     assert result["registered"] is True
+    assert "Would have updated" in result["msg"]
 
 
-def test_duplicate_ek_error_is_not_changed(mock_module, client):
-    # The first read finds nothing (same EK enrolled by a concurrent run), the read after the error finds it.
-    client.tpm.read_tpm_by_id.side_effect = [None, _record(name="other-host")]
-    client.tpm.register_tpm.side_effect = VaultApiError(f"API request failed: ['{ALREADY_EXISTS}']", 400, [])
+def test_check_mode_update_existing_with_changes(mock_module, client):
+    mock_module.check_mode = True
+    mock_module.params["update"] = True
+    mock_module.params["metadata"] = {"env": "staging"}
+    client.tpm.read_tpm_by_id.return_value = _record(metadata={"env": "prod"}, disabled=True)
 
     result, failed = _run(mock_module, client)
 
     assert not failed
-    assert client.tpm.read_tpm_by_id.call_count == 2
-    client.tpm.read_tpm_by_id.assert_called_with(EK_ID)
-    assert result["changed"] is False
+    _no_writes(client)
+    assert result["changed"] is True
     assert result["registered"] is True
-    assert result["name"] == "other-host"
-    assert result["tpm_id"] == EK_ID
+    assert result["metadata"] == {"env": "staging"}
+    assert result["disabled"] is True
+    assert result["msg"] == "Would have updated TPM identity 'host-1' if not in check mode."
 
 
-def test_duplicate_ek_error_is_matched_on_text_not_status_code(mock_module, client):
-    client.tpm.read_tpm_by_id.side_effect = [None, _record()]
-    client.tpm.register_tpm.side_effect = VaultApiError(f"API request failed: ['{ALREADY_EXISTS}']", 409, [])
+def test_check_mode_update_without_metadata_keeps_stored_metadata(mock_module, client):
+    mock_module.check_mode = True
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record(name="old-name", metadata={"a": "b"})
+
+    result, failed = _run(mock_module, client)
+
+    assert result["changed"] is True
+    assert result["metadata"] == {"a": "b"}
+    assert result["name"] == "host-1"
+
+
+def test_check_mode_update_unchanged(mock_module, client):
+    mock_module.check_mode = True
+    mock_module.params["update"] = True
+    client.tpm.read_tpm_by_id.return_value = _record()
 
     result, failed = _run(mock_module, client)
 
     assert not failed
+    _no_writes(client)
     assert result["changed"] is False
 
 
-def test_duplicate_ek_error_but_record_cannot_be_read_back_fails(mock_module, client):
-    client.tpm.read_tpm_by_id.side_effect = [None, None]
-    client.tpm.register_tpm.side_effect = VaultApiError(f"API request failed: ['{ALREADY_EXISTS}']", 400, [])
+def test_check_mode_update_new_tpm_with_name_in_use_fails(mock_module, client):
+    mock_module.check_mode = True
+    mock_module.params["update"] = True
+    client.tpm.read_tpm.return_value = _record(tpm_id="sha256-other")
 
     result, failed = _run(mock_module, client)
 
     assert failed
-    assert "could not be read back" in result["msg"]
-    assert EK_ID in result["msg"]
+    assert "already used by a TPM with a different endorsement key" in result["msg"]
 
 
-def test_name_taken_by_another_ek_after_the_read_gives_reenroll_message(mock_module, client):
-    # A race: the name was enrolled with a different EK between the reads and the POST.
-    client.tpm.register_tpm.side_effect = VaultApiError(
-        "API request failed: ['tpm_ek_public_key cannot be updated']", 400, []
-    )
+def test_check_mode_update_new_tpm(mock_module, client):
+    mock_module.check_mode = True
+    mock_module.params["update"] = True
 
     result, failed = _run(mock_module, client)
 
-    assert failed
-    assert "force_reenroll: true" in result["msg"]
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is True
+    assert result["registered"] is False
 
 
 def test_404_on_registration_reports_enterprise_required(mock_module, client):
@@ -332,6 +441,7 @@ def test_permission_denied_on_registration(mock_module, client):
 
 
 def test_permission_denied_on_read(mock_module, client):
+    mock_module.params["update"] = True
     client.tpm.read_tpm_by_id.side_effect = VaultPermissionError("denied", 403, [])
 
     result, failed = _run(mock_module, client)
@@ -390,6 +500,7 @@ def test_non_string_metadata_value_fails_locally(mock_module, client):
 
 
 def test_whitespace_variants_of_pem_give_the_same_id(mock_module, client):
+    mock_module.params["update"] = True
     mock_module.params["ek_pem"] = "  \n" + EK_PEM.replace("\n", "\r\n")
     client.tpm.read_tpm_by_id.return_value = _record()
 
@@ -401,6 +512,7 @@ def test_whitespace_variants_of_pem_give_the_same_id(mock_module, client):
 
 
 def test_unexpected_error_is_reported(mock_module, client):
+    mock_module.params["update"] = True
     client.tpm.read_tpm_by_id.side_effect = RuntimeError("boom")
 
     result, failed = _run(mock_module, client)
@@ -434,6 +546,8 @@ def test_argument_spec():
     assert spec["name"]["required"] is True
     assert spec["ek_pem"]["required"] is True
     assert spec["state"]["choices"] == ["present"]
+    assert spec["update"]["type"] == "bool"
+    assert spec["update"]["default"] is False
     assert spec["metadata"]["type"] == "dict"
     assert captured["supports_check_mode"] is True
 
