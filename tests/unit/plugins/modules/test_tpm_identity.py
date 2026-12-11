@@ -70,6 +70,7 @@ def mock_module():
         "state": "present",
         "ek_pem": EK_PEM,
         "update": False,
+        "force_reenroll": False,
         "metadata": None,
     }
     module.check_mode = False
@@ -196,7 +197,10 @@ def test_name_used_by_another_ek_fails(mock_module, client):
     result, failed = _run(mock_module, client)
 
     assert failed
-    assert result["msg"] == "TPM identity name 'host-1' is already used by a TPM with a different endorsement key."
+    assert result["msg"] == (
+        "TPM identity name 'host-1' is already used by a TPM with a different endorsement key. "
+        "If the TPM hardware of this host was replaced, set force_reenroll: true to replace the old record."
+    )
 
 
 def test_update_enrolls_when_no_record_exists(mock_module, client):
@@ -413,6 +417,221 @@ def test_check_mode_update_new_tpm(mock_module, client):
     assert result["registered"] is False
 
 
+OLD_ID = "sha256-old"
+
+
+def _force(mock_module, client, old=None, registered=None, **params):
+    """Set up force_reenroll=true with an old record under the name and/or the new EK already registered."""
+    mock_module.params["force_reenroll"] = True
+    mock_module.params.update(params)
+    client.tpm.read_tpm.return_value = old
+    client.tpm.read_tpm_by_id.return_value = registered
+
+
+def test_force_reenroll_replaces_the_record_holding_the_name(mock_module, client):
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID), metadata={"env": "prod"})
+    client.tpm.register_tpm.return_value = {"data": _record(metadata={"env": "prod"})}
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.read_tpm_by_id.assert_called_once_with(EK_ID)
+    client.tpm.read_tpm.assert_called_once_with("host-1")
+    # The old record is deleted by its ID, then the new EK is enrolled with a plain create (no id in the body).
+    client.tpm.delete_tpm.assert_called_once_with(OLD_ID)
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata={"env": "prod"})
+    client.tpm.update_tpm.assert_not_called()
+    assert [c[0] for c in client.tpm.method_calls if c[0] in ("delete_tpm", "register_tpm")] == [
+        "delete_tpm",
+        "register_tpm",
+    ]
+    assert result["changed"] is True
+    assert result["registered"] is True
+    assert result["tpm_id"] == EK_ID
+    assert result["metadata"] == {"env": "prod"}
+    assert result["msg"] == f"TPM identity 'host-1' re-enrolled successfully, replacing TPM ID {OLD_ID}"
+
+
+def test_force_reenroll_works_together_with_update(mock_module, client):
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID), update=True)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_called_once_with(OLD_ID)
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None)
+    assert result["changed"] is True
+
+
+def test_without_force_reenroll_a_different_ek_under_the_name_is_not_deleted(mock_module, client):
+    # Vault rejects the create ("tpm_ek_public_key cannot be updated") and the module reports a name clash.
+    client.tpm.read_tpm.return_value = _record(tpm_id=OLD_ID)
+    client.tpm.register_tpm.side_effect = VaultApiError(
+        "API request failed: ['tpm_ek_public_key cannot be updated']", 400, []
+    )
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already used by a TPM with a different endorsement key" in result["msg"]
+    assert "set force_reenroll: true" in result["msg"]
+    client.tpm.delete_tpm.assert_not_called()
+
+
+def test_name_clash_does_not_suggest_force_reenroll_when_it_is_already_set(mock_module, client):
+    # Only reachable if the name is taken between the read and the create, so the hint would mislead.
+    _force(mock_module, client)
+    client.tpm.register_tpm.side_effect = VaultApiError(
+        "API request failed: ['tpm_ek_public_key cannot be updated']", 400, []
+    )
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already used by a TPM with a different endorsement key" in result["msg"]
+    assert "force_reenroll" not in result["msg"]
+
+
+def test_force_reenroll_is_idempotent_when_the_name_already_has_the_new_ek(mock_module, client):
+    # After a successful re-enrollment the name holds the new EK, so a re-run has nothing to do.
+    _force(mock_module, client, registered=_record())
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    client.tpm.read_tpm.assert_not_called()
+    assert result["changed"] is False
+    assert result["registered"] is True
+    assert result["msg"] == "TPM identity 'host-1' is already up to date"
+
+
+def test_force_reenroll_updates_metadata_of_the_matching_record(mock_module, client):
+    _force(mock_module, client, registered=_record(metadata={"env": "prod"}), metadata={"env": "staging"})
+    client.tpm.register_tpm.return_value = {"data": _record(metadata={"env": "staging"})}
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_not_called()
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata={"env": "staging"}, tpm_id=EK_ID)
+    assert result["changed"] is True
+
+
+def test_force_reenroll_never_deletes_when_the_new_ek_is_registered_under_another_name(mock_module, client):
+    # Deleting first would leave the host unenrolled, because Vault rejects an EK that is already registered.
+    # Vault would answer "tpm_ek_public_key cannot be updated" here, because it resolves the name first, so the
+    # module reports the real cause itself and sends nothing.
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID), registered=_record(name="other-host"))
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already registered as 'other-host'" in result["msg"]
+    assert result["tpm_id"] == EK_ID
+    _no_writes(client)
+    client.tpm.read_tpm.assert_not_called()
+
+
+def test_force_reenroll_with_update_renames_a_record_registered_under_another_name(mock_module, client):
+    _force(mock_module, client, registered=_record(name="other-host"), update=True)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_not_called()
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None, tpm_id=EK_ID)
+    assert result["msg"] == "TPM identity 'host-1' updated successfully"
+
+
+def test_force_reenroll_enrolls_normally_when_the_name_is_unused(mock_module, client):
+    _force(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.delete_tpm.assert_not_called()
+    client.tpm.register_tpm.assert_called_once_with(EK_PEM, name="host-1", metadata=None, tpm_id=None)
+    assert result["msg"] == "TPM identity 'host-1' enrolled successfully"
+
+
+def test_force_reenroll_reports_a_failed_enrollment_after_the_delete(mock_module, client):
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID))
+    client.tpm.register_tpm.side_effect = VaultApiError("invalid metadata", 400, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    client.tpm.delete_tpm.assert_called_once_with(OLD_ID)
+    assert OLD_ID in result["msg"]
+    assert "was deleted" in result["msg"]
+    assert "the host is currently not enrolled" in result["msg"]
+    assert "invalid metadata" in result["msg"]
+    assert result["tpm_id"] == EK_ID
+
+
+def test_force_reenroll_delete_failure_does_not_enroll(mock_module, client):
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID))
+    client.tpm.delete_tpm.side_effect = VaultPermissionError("denied", 403, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == "Permission denied: denied"
+    client.tpm.register_tpm.assert_not_called()
+
+
+def test_force_reenroll_check_mode_makes_no_write(mock_module, client):
+    mock_module.check_mode = True
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID), metadata={"env": "prod"})
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is True
+    assert result["registered"] is False
+    assert result["tpm_id"] == EK_ID
+    assert result["name"] == "host-1"
+    assert result["metadata"] == {"env": "prod"}
+    assert result["msg"] == (
+        f"Would have replaced TPM identity 'host-1' (TPM ID {OLD_ID}) with a new endorsement key if not in check mode."
+    )
+
+
+def test_force_reenroll_check_mode_when_up_to_date(mock_module, client):
+    mock_module.check_mode = True
+    _force(mock_module, client, registered=_record())
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    _no_writes(client)
+    assert result["changed"] is False
+
+
+def test_force_reenroll_check_mode_new_ek_under_another_name_fails(mock_module, client):
+    mock_module.check_mode = True
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID), registered=_record(name="other-host"))
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert "already registered as 'other-host'" in result["msg"]
+    _no_writes(client)
+
+
+def test_force_reenroll_permission_denied_on_read(mock_module, client):
+    mock_module.params["force_reenroll"] = True
+    client.tpm.read_tpm_by_id.side_effect = VaultPermissionError("denied", 403, [])
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == "Permission denied: denied"
+    _no_writes(client)
+
+
 def test_404_on_registration_reports_enterprise_required(mock_module, client):
     client.tpm.register_tpm.side_effect = VaultSecretNotFoundError("not found", 404, [])
 
@@ -548,6 +767,8 @@ def test_argument_spec():
     assert spec["state"]["choices"] == ["present"]
     assert spec["update"]["type"] == "bool"
     assert spec["update"]["default"] is False
+    assert spec["force_reenroll"]["type"] == "bool"
+    assert spec["force_reenroll"]["default"] is False
     assert spec["metadata"]["type"] == "dict"
     assert captured["supports_check_mode"] is True
 
