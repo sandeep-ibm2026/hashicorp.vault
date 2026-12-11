@@ -1,0 +1,813 @@
+---
+# Integration tests for tpm_identity (state=present with ek_pem, update, and check mode).
+#
+# With update=false (the default) the module sends a plain create request and Vault rejects an EK that is already
+# registered, so a cloned VM is not mistaken for an enrolled host. With update=true the module computes the TPM ID
+# from the EK and updates the existing record. Besides the module flows, this target
+# holds contract probes: raw API calls (ansible.builtin.uri) that assert Vault's status code and error text, so a
+# change in the Vault contract fails here. The observed status codes are printed in the task output.
+- name: Run tpm_identity integration tests
+  collections:
+    - hashicorp.vault
+  module_defaults:
+    group/hashicorp.vault.vault:
+      url: "{{ vault_url }}"
+      namespace: "{{ vault_namespace }}"
+      auth_method: token
+      token: "{{ vault_token_from_setup_auth_token }}"
+  vars:
+    tpm_headers:
+      X-Vault-Token: "{{ vault_token_from_setup_auth_token }}"
+      X-Vault-Namespace: "{{ vault_namespace }}"
+  block:
+    - name: Check Vault health and enterprise availability (GET /v1/sys/health)
+      ansible.builtin.uri:
+        url: "{{ tpm_identity_health_url }}"
+        method: GET
+        status_code: [200, 299]
+        return_content: true
+      register: vault_health_check
+      ignore_errors: true
+
+    - name: Report skipped tests when Vault Enterprise is unavailable
+      ansible.builtin.debug:
+        msg: >-
+          Skipping tpm_identity integration tests: Vault Enterprise >= 2.2.0 required.
+          Server returned enterprise={{ vault_health_check.json.enterprise | default(false) }}
+          version={{ vault_health_check.json.version | default('unknown') }}.
+      when: >-
+        vault_health_check is failed or
+        not (vault_health_check.json.enterprise | default(false))
+
+    - name: Exercise tpm_identity module
+      when: >-
+        not (vault_health_check is failed) and
+        (vault_health_check.json.enterprise | default(false))
+      block:
+        - name: Remove records left over from an earlier run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          loop:
+            - "{{ tpm_identity_id_a }}"
+            - "{{ tpm_identity_id_b }}"
+
+        # ---------------------------------------------------------------------------------------------
+        # T-4: missing or invalid EK. Vault answers; the module never sends these (it fails locally).
+        # ---------------------------------------------------------------------------------------------
+        - name: Probe T-4 missing tpm_ek_public_key
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "probe-missing-ek-{{ tpm_identity_resource_suffix }}"
+            status_code: [400]
+            return_content: true
+          register: probe_missing_ek
+
+        - name: Probe T-4 not a PEM
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "probe-bad-ek-{{ tpm_identity_resource_suffix }}"
+              tpm_ek_public_key: "not a pem"
+            status_code: [400, 500]
+            return_content: true
+          register: probe_bad_ek
+
+        - name: Probe T-4 wrong PEM block type (CERTIFICATE)
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "probe-cert-ek-{{ tpm_identity_resource_suffix }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_a | replace('PUBLIC KEY', 'CERTIFICATE') }}"
+            status_code: [400, 500]
+            return_content: true
+          register: probe_cert_ek
+
+        - name: Assert T-4 status codes and texts
+          ansible.builtin.assert:
+            that:
+              - "'missing tpm_ek_public_key field' in (probe_missing_ek.json.errors | join(' '))"
+              - "'invalid tpm_ek_public_key' in (probe_bad_ek.json.errors | join(' '))"
+              - "'invalid tpm_ek_public_key' in (probe_cert_ek.json.errors | join(' '))"
+              - "'PUBLIC KEY' in (probe_cert_ek.json.errors | join(' '))"
+
+        - name: Show T-4 observed status codes
+          ansible.builtin.debug:
+            msg: >-
+              missing={{ probe_missing_ek.status }} not_a_pem={{ probe_bad_ek.status }}
+              certificate_block={{ probe_cert_ek.status }}
+
+        - name: A bad PEM fails in the module before any request, so nothing is created
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "not a pem"
+          register: bad_pem
+          ignore_errors: true
+
+        - name: Assert the module failed locally
+          ansible.builtin.assert:
+            that:
+              - bad_pem is failed
+              - "'Invalid ek_pem' in bad_pem.msg"
+
+        # ---------------------------------------------------------------------------------------------
+        # Create, check mode, idempotency (T-1, T-2, T-17)
+        # ---------------------------------------------------------------------------------------------
+        - name: Create in check mode
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: ansible-integration
+          register: create_check
+          check_mode: true
+
+        - name: Check mode reports a change and the computed id, and registers nothing
+          ansible.builtin.assert:
+            that:
+              - create_check is changed
+              - create_check.registered == false
+              - create_check.tpm_id == tpm_identity_id_a
+              - create_check.name == tpm_identity_name
+              - create_check.metadata.team == "ansible-integration"
+              - "'Would have enrolled' in create_check.msg"
+
+        - name: Confirm check mode wrote nothing (GET by id is 404)
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+
+        - name: Create the TPM identity
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: ansible-integration
+              resource_suffix: "{{ tpm_identity_resource_suffix }}"
+          register: create
+
+        - name: Read the record Vault stored
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            return_content: true
+          register: stored_a
+
+        - name: Assert T-1 and T-2 (the id Vault returns equals the id computed from the PEM)
+          ansible.builtin.assert:
+            that:
+              - create is changed
+              - create.registered == true
+              - create.tpm_id == tpm_identity_id_a
+              - create.name == tpm_identity_name
+              - create.disabled == false
+              - create.metadata.team == "ansible-integration"
+              - stored_a.json.data.id == create.tpm_id
+              - stored_a.json.data.name == tpm_identity_name
+
+        - name: Re-run with update true is idempotent
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: ansible-integration
+              resource_suffix: "{{ tpm_identity_resource_suffix }}"
+            update: true
+          register: rerun
+
+        - name: Re-run with update true in check mode is idempotent
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            update: true
+          register: rerun_check
+          check_mode: true
+
+        - name: Assert idempotency
+          ansible.builtin.assert:
+            that:
+              - rerun is not changed
+              - rerun.registered == true
+              - rerun.tpm_id == tpm_identity_id_a
+              - rerun_check is not changed
+              - rerun_check.tpm_id == tpm_identity_id_a
+
+        # ---------------------------------------------------------------------------------------------
+        # A registered EK under another name is an error unless update is true (clone detection)
+        # ---------------------------------------------------------------------------------------------
+        - name: Same EK under a different name fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_alias_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+          register: other_name
+          ignore_errors: true
+
+        - name: Same EK under a different name fails in check mode too
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_alias_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+          register: other_name_check
+          check_mode: true
+          ignore_errors: true
+
+        - name: The alias name was not created
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/name/{{ tpm_identity_alias_name }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+
+        - name: Assert the module reports the registered EK and does not report ok
+          ansible.builtin.assert:
+            that:
+              - other_name is failed
+              - other_name_check is failed
+              - "'already registered' in other_name.msg"
+              - "'already registered' in other_name_check.msg"
+              - "'update: true' in other_name.msg"
+              - other_name.tpm_id == tpm_identity_id_a
+
+        - name: Check mode previews renaming with update true
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_alias_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            update: true
+          register: rename_check
+          check_mode: true
+
+        - name: Rename the record with update true
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_alias_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            update: true
+          register: rename
+
+        - name: Rename it back
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            update: true
+          register: rename_back
+
+        - name: Assert the record keeps its id and only the name changes
+          ansible.builtin.assert:
+            that:
+              - rename_check is changed
+              - rename_check.name == tpm_identity_alias_name
+              - rename is changed
+              - rename.tpm_id == tpm_identity_id_a
+              - rename.name == tpm_identity_alias_name
+              - rename.metadata.team == "ansible-integration"
+              - rename_back is changed
+              - rename_back.name == tpm_identity_name
+
+        - name: Update the metadata of an existing record
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: changed
+            update: true
+          register: other_metadata
+
+        - name: Restore the metadata
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: ansible-integration
+            update: true
+          register: restore_metadata
+
+        - name: Assert metadata was replaced and restored
+          ansible.builtin.assert:
+            that:
+              - other_metadata is changed
+              - other_metadata.metadata.team == "changed"
+              - restore_metadata is changed
+              - restore_metadata.metadata.team == "ansible-integration"
+
+        - name: Disable the record through the API
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              disabled: true
+            status_code: [200]
+
+        - name: Run update on a disabled record
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            update: true
+          register: on_disabled
+
+        - name: Assert the record is still disabled and nothing changed
+          ansible.builtin.assert:
+            that:
+              - on_disabled is not changed
+              - on_disabled.disabled == true
+
+        - name: Enable the record again
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              disabled: false
+            status_code: [200]
+
+        # ---------------------------------------------------------------------------------------------
+        # Same name, different EK: fails and changes nothing (T-6)
+        # ---------------------------------------------------------------------------------------------
+        - name: Different EK under the same name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: different_ek
+          ignore_errors: true
+
+        - name: Different EK under the same name in check mode also fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: different_ek_check
+          check_mode: true
+          ignore_errors: true
+
+        - name: Different EK under the same name also fails with update true
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+          register: different_ek_update
+          ignore_errors: true
+
+        - name: Read the original record and the new key's id
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item.id }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: "{{ item.status }}"
+          loop:
+            - { id: "{{ tpm_identity_id_a }}", status: [200] }
+            - { id: "{{ tpm_identity_id_b }}", status: [404] }
+
+        - name: Assert the failure names the name clash and the original record is intact
+          ansible.builtin.assert:
+            that:
+              - different_ek is failed
+              - different_ek_check is failed
+              - different_ek_update is failed
+              - "'already used by a TPM with a different endorsement key' in different_ek.msg"
+              - "'already used by a TPM with a different endorsement key' in different_ek_check.msg"
+              - "'already used by a TPM with a different endorsement key' in different_ek_update.msg"
+
+        - name: Probe T-6 raw POST of another EK on the existing name
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_name }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_b }}"
+            status_code: [400]
+            return_content: true
+          register: probe_different_ek
+
+        - name: Assert T-6
+          ansible.builtin.assert:
+            that:
+              - "'tpm_ek_public_key cannot be updated' in (probe_different_ek.json.errors | join(' '))"
+
+        # ---------------------------------------------------------------------------------------------
+        # Contract probes T-5, T-7, T-8
+        # ---------------------------------------------------------------------------------------------
+        - name: Probe T-5 same EK under a second name
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_alias_name }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_a }}"
+            status_code: [400, 409]
+            return_content: true
+          register: probe_duplicate_ek
+
+        - name: Assert T-5 and record the status code (C-8)
+          ansible.builtin.assert:
+            that:
+              - "'tpm record already exists for given tpm_ek_public_key' in (probe_duplicate_ek.json.errors | join(' '))"
+
+        - name: Show the duplicate-EK status code
+          ansible.builtin.debug:
+            msg: "T-5 / C-8 duplicate EK status code is {{ probe_duplicate_ek.status }}"
+
+        - name: Probe T-7 POST of the existing name and the same EK takes the update path and replaces metadata
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_name }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_a }}"
+              metadata:
+                replaced: "yes"
+            status_code: [200]
+            return_content: true
+          register: probe_update_path
+
+        - name: Assert T-7 (a blind POST would rewrite the metadata)
+          ansible.builtin.assert:
+            that:
+              - probe_update_path.json.data.id == tpm_identity_id_a
+              - "probe_update_path.json.data.metadata == {'replaced': 'yes'}"
+
+        - name: Module detects the metadata the probe replaced and puts it back
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_name }}"
+            ek_pem: "{{ tpm_identity_pem_a }}"
+            metadata:
+              team: ansible-integration
+            update: true
+          register: after_probe
+
+        - name: Assert the module repaired the drift
+          ansible.builtin.assert:
+            that:
+              - after_probe is changed
+              - "after_probe.metadata == {'team': 'ansible-integration'}"
+
+        - name: Probe T-8 names are case-insensitive (GET with the upper-cased name finds the same record)
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/name/{{ tpm_identity_name | upper }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 404]
+            return_content: true
+          register: probe_case
+
+        - name: Show the case sensitivity result
+          ansible.builtin.debug:
+            msg: >-
+              T-8 name lookup with different case returned {{ probe_case.status }}
+              ({{ 'names are case-insensitive' if probe_case.status == 200 else 'names are case-sensitive' }})
+
+        - name: Probe T-8 another EK under the upper-cased name
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "{{ tpm_identity_name | upper }}"
+              tpm_ek_public_key: "{{ tpm_identity_pem_b }}"
+            status_code: [200, 400]
+            return_content: true
+          register: probe_case_create
+
+        - name: Remove the record the case probe created, if it was created
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        - name: Assert the two probes agree with each other
+          ansible.builtin.assert:
+            that:
+              - (probe_case.status == 200) == (probe_case_create.status == 400)
+
+        # ---------------------------------------------------------------------------------------------
+        # T-3: PEM whitespace variants. The helper and Vault must give the same id.
+        # ---------------------------------------------------------------------------------------------
+        - name: Probe T-3 post each whitespace variant of one key under its own name
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              name: "probe-ws-{{ item.key }}-{{ tpm_identity_resource_suffix }}"
+              tpm_ek_public_key: "{{ item.value }}"
+            status_code: [200, 400]
+            return_content: true
+          loop: "{{ tpm_identity_pem_variants | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+          register: probe_whitespace
+
+        - name: Assert T-3 (the first variant is accepted and gets the id the helper computes)
+          ansible.builtin.assert:
+            that:
+              - probe_whitespace.results[0].status == 200
+              - probe_whitespace.results[0].json.data.id == tpm_identity_id_b
+
+        - name: Assert T-3 (every other variant is the same key, so Vault reports a duplicate)
+          ansible.builtin.assert:
+            that:
+              - item.status == 400
+              - "'tpm record already exists for given tpm_ek_public_key' in (item.json.errors | join(' '))"
+          loop: "{{ probe_whitespace.results[1:] }}"
+          loop_control:
+            label: "{{ item.item.key }} status={{ item.status }}"
+
+        - name: Remove the T-3 probe record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        - name: Enroll with each whitespace variant through the module
+          hashicorp.vault.tpm_identity:
+            name: "ws-{{ item.key }}-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ item.value }}"
+          loop: "{{ tpm_identity_pem_variants | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+          register: whitespace_modules
+          ignore_errors: true
+
+        - name: Only the first variant creates the record, the others are the same key and are rejected
+          ansible.builtin.assert:
+            that:
+              - whitespace_modules.results[0] is changed
+              - whitespace_modules.results[0].tpm_id == tpm_identity_id_b
+              - item is failed
+              - item.tpm_id == tpm_identity_id_b
+              - "'already registered' in item.msg"
+          loop: "{{ whitespace_modules.results[1:] }}"
+          loop_control:
+            label: "{{ item.item.key }}"
+
+        - name: Remove the whitespace test record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        # ---------------------------------------------------------------------------------------------
+        # update true enrolls an EK that is not registered yet (an id is sent only for an existing record)
+        # ---------------------------------------------------------------------------------------------
+        - name: Enroll an unregistered EK with update true
+          hashicorp.vault.tpm_identity:
+            name: "upd-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+          register: update_enroll
+
+        - name: Enroll it again with update true
+          hashicorp.vault.tpm_identity:
+            name: "upd-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            update: true
+          register: update_enroll_again
+
+        - name: Assert enrollment then idempotency
+          ansible.builtin.assert:
+            that:
+              - update_enroll is changed
+              - update_enroll.tpm_id == tpm_identity_id_b
+              - update_enroll_again is not changed
+
+        - name: Remove the update test record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+
+        # ---------------------------------------------------------------------------------------------
+        # T-12: metadata validation
+        # ---------------------------------------------------------------------------------------------
+        - name: Probe T-12 metadata rules on the existing record
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_a }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              metadata: "{{ item.value }}"
+            status_code: [400]
+            return_content: true
+          loop: "{{ tpm_identity_invalid_metadata | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+          register: probe_metadata
+
+        - name: Assert every rule is reported as invalid metadata
+          ansible.builtin.assert:
+            that:
+              - "'invalid metadata' in (item.json.errors | join(' '))"
+          loop: "{{ probe_metadata.results }}"
+          loop_control:
+            label: "{{ item.item.key }}"
+
+        - name: The module surfaces Vault's metadata error when it creates a record
+          hashicorp.vault.tpm_identity:
+            name: "meta-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata: "{{ tpm_identity_invalid_metadata.too_many_pairs }}"
+          register: module_metadata
+          ignore_errors: true
+
+        - name: Assert the module failed with Vault's message and wrote nothing
+          ansible.builtin.assert:
+            that:
+              - module_metadata is failed
+              - "'invalid metadata' in module_metadata.msg"
+
+        - name: Confirm nothing was written for the invalid metadata
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [404]
+
+        - name: Non-string metadata values fail in the module
+          hashicorp.vault.tpm_identity:
+            name: "meta-{{ tpm_identity_resource_suffix }}"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+            metadata:
+              count: 5
+          register: module_metadata_int
+          ignore_errors: true
+
+        - name: Assert non-string metadata failed locally
+          ansible.builtin.assert:
+            that:
+              - module_metadata_int is failed
+              - "'metadata values must be strings' in module_metadata_int.msg"
+
+        # ---------------------------------------------------------------------------------------------
+        # T-16: a token that can only read fails with the permission message, and info still works
+        # ---------------------------------------------------------------------------------------------
+        - name: Create a read-only policy for TPM identities
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_policy_name }}"
+            method: PUT
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policy: |
+                path "identity/tpm/*" {
+                  capabilities = ["read"]
+                }
+            status_code: [200, 204]
+          register: tpm_policy
+          ignore_errors: true
+
+        - name: Create a token with only that policy
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/auth/token/create"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body:
+              policies:
+                - "{{ tpm_identity_policy_name }}"
+              ttl: 15m
+              no_default_policy: true
+            status_code: [200]
+            return_content: true
+          register: tpm_ro_token
+          no_log: true
+          when: tpm_policy is succeeded
+
+        - name: Exercise a read-only token
+          when: tpm_policy is succeeded and tpm_ro_token is succeeded
+          block:
+            - name: Read-only token cannot enroll
+              hashicorp.vault.tpm_identity:
+                token: "{{ tpm_ro_token.json.auth.client_token }}"
+                name: "ro-{{ tpm_identity_resource_suffix }}"
+                ek_pem: "{{ tpm_identity_pem_b }}"
+              register: ro_enroll
+              ignore_errors: true
+              no_log: true
+
+            - name: Read-only token can read through tpm_identity_info
+              hashicorp.vault.tpm_identity_info:
+                token: "{{ tpm_ro_token.json.auth.client_token }}"
+                tpm_id: "{{ tpm_identity_id_a }}"
+              register: ro_info
+              no_log: true
+
+            - name: Read-only token sees an already enrolled TPM as unchanged with update true
+              hashicorp.vault.tpm_identity:
+                token: "{{ tpm_ro_token.json.auth.client_token }}"
+                name: "{{ tpm_identity_name }}"
+                ek_pem: "{{ tpm_identity_pem_a }}"
+                update: true
+              register: ro_present
+              no_log: true
+
+            - name: Assert permission behavior
+              ansible.builtin.assert:
+                that:
+                  - ro_enroll is failed
+                  - "'Permission denied' in ro_enroll.msg"
+                  - ro_info.found == true
+                  - ro_present is not changed
+
+        # ---------------------------------------------------------------------------------------------
+        # T-13: namespace scoping
+        # ---------------------------------------------------------------------------------------------
+        - name: Create a child namespace
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/namespaces/{{ tpm_identity_child_ns }}"
+            method: POST
+            headers: "{{ tpm_headers }}"
+            body_format: json
+            body: {}
+            status_code: [200, 204]
+          register: child_ns
+          ignore_errors: true
+
+        - name: Exercise namespace scoping
+          when: child_ns is succeeded
+          vars:
+            child_path: >-
+              {{ tpm_identity_child_ns if vault_namespace in ['', 'root']
+              else vault_namespace ~ '/' ~ tpm_identity_child_ns }}
+          block:
+            - name: Enroll the same name with another EK in the child namespace
+              hashicorp.vault.tpm_identity:
+                namespace: "{{ child_path }}"
+                name: "{{ tpm_identity_name }}"
+                ek_pem: "{{ tpm_identity_pem_b }}"
+              register: child_enroll
+
+            - name: Read each id from both namespaces
+              ansible.builtin.uri:
+                url: "{{ tpm_identity_api }}/id/{{ item.id }}"
+                method: GET
+                headers:
+                  X-Vault-Token: "{{ vault_token_from_setup_auth_token }}"
+                  X-Vault-Namespace: "{{ item.ns }}"
+                status_code: "{{ item.status }}"
+              loop:
+                - { id: "{{ tpm_identity_id_b }}", ns: "{{ child_path }}", status: [200] }
+                - { id: "{{ tpm_identity_id_b }}", ns: "{{ vault_namespace }}", status: [404] }
+                - { id: "{{ tpm_identity_id_a }}", ns: "{{ child_path }}", status: [404] }
+                - { id: "{{ tpm_identity_id_a }}", ns: "{{ vault_namespace }}", status: [200] }
+
+            - name: Assert the same name is independent per namespace
+              ansible.builtin.assert:
+                that:
+                  - child_enroll is changed
+                  - child_enroll.tpm_id == tpm_identity_id_b
+
+      always:
+        - name: Remove the TPM records created by this test
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ item }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          loop:
+            - "{{ tpm_identity_id_a }}"
+            - "{{ tpm_identity_id_b }}"
+          ignore_errors: true
+
+        - name: Remove the child namespace
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/namespaces/{{ tpm_identity_child_ns }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          when: child_ns is defined and child_ns is succeeded
+          ignore_errors: true
+
+        - name: Remove the read-only policy
+          ansible.builtin.uri:
+            url: "{{ vault_url | regex_replace('/+$', '') }}/v1/sys/policies/acl/{{ tpm_identity_policy_name }}"
+            method: DELETE
+            headers: "{{ tpm_headers }}"
+            status_code: [200, 204, 404]
+          when: tpm_policy is defined and tpm_policy is succeeded
+          ignore_errors: true
