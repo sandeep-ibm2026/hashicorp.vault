@@ -20,7 +20,9 @@ description:
     Vault deliberately rejects a create request for an EK that is already registered, so that a cloned VM
     that still presents the original TPM's EK is not mistaken for an enrolled host.
     In that case the module fails and changes nothing.
-  - The same happens if the O(name) is already used by a TPM with a different EK.
+  - The same happens if the O(name) is already used by a TPM with a different EK, unless O(force_reenroll=true).
+  - With O(force_reenroll=true) a TPM identity that uses the O(name) with a different EK is deleted and the
+    new EK is enrolled under that name. Use this after the TPM hardware of a host was replaced.
   - With O(update=true) the module updates an existing TPM identity. It computes the TPM ID from O(ek_pem)
     (V(sha256-) followed by the hex SHA-256 of the DER encoded public key) and, if a record with that ID exists,
     updates its name and metadata. If no record exists it is enrolled as usual.
@@ -31,7 +33,7 @@ options:
   name:
     description:
       - Name of the TPM identity in Vault, normally the host name.
-      - Vault rejects a name that is already used by a TPM with a different EK.
+      - Vault rejects a name that is already used by a TPM with a different EK, unless O(force_reenroll=true).
       - With O(update=true) and an existing TPM identity, the stored name is changed to this value.
     type: str
     required: true
@@ -51,6 +53,23 @@ options:
         If none exists, the TPM is enrolled.
       - With V(false), a request whose O(name) and EK both match an existing record is accepted by Vault and
         updates that record.
+    type: bool
+    default: false
+  force_reenroll:
+    description:
+      - Whether to replace the TPM identity that uses O(name) when it was enrolled with a different EK, for
+        example after the TPM hardware of the host was replaced.
+      - When V(true) and the O(name) belongs to a TPM with a different EK, that record is deleted by its TPM ID and
+        the new EK is then enrolled under the same name with the given O(metadata).
+      - When V(false), a name that belongs to a TPM with a different EK is an error and nothing is changed.
+      - The delete and the enrollment are two separate requests to Vault and are not atomic. If the enrollment fails
+        after the delete, the old record is gone and the host is not enrolled. The error message says so.
+      - Deleting a TPM identity also removes it from all TPM groups. The new record is enabled and has only the
+        metadata given in O(metadata). The old TPM ID no longer exists afterwards.
+      - Nothing is deleted if the new EK is already registered, because Vault would reject the enrollment.
+        Without O(update=true) the module then fails.
+      - Has no effect when the O(name) is unused. When the O(name) already belongs to this EK it behaves like
+        O(update=true), so a re-run after a successful re-enrollment reports no change.
     type: bool
     default: false
   ek_pem:
@@ -97,6 +116,15 @@ EXAMPLES = r'''
     metadata:
       env: staging
     update: true
+  delegate_to: localhost
+
+- name: Re-enroll a host after its TPM was replaced (idempotent on re-run)
+  hashicorp.vault.tpm_identity:
+    url: "https://vault.example.com:8200"
+    token: "{{ vault_token }}"
+    name: "{{ inventory_hostname }}"
+    ek_pem: "{{ lookup('ansible.builtin.file', 'ek/' ~ inventory_hostname ~ '.pem') }}"
+    force_reenroll: true
   delegate_to: localhost
 
 - name: Preview the enrollment without changing Vault
@@ -177,7 +205,10 @@ def _outputs(tpm_id, record, registered=True):
 
 
 def _fail_name_in_use(module, name):
-    module.fail_json(msg=f"TPM identity name {name!r} is already used by a TPM with a different endorsement key.")
+    hint = ""
+    if not module.params.get("force_reenroll"):
+        hint = " If the TPM hardware of this host was replaced, set force_reenroll: true to replace the old record."
+    module.fail_json(msg=f"TPM identity name {name!r} is already used by a TPM with a different endorsement key.{hint}")
 
 
 def _fail_already_registered(module, tpm_id, existing=None):
@@ -250,6 +281,43 @@ def _preview_create(module, client, tpm_id):
     return existing
 
 
+def _reenroll(module, client, tpm_id, old):
+    """
+    Replace the record that holds the name with a record for the new EK: delete the old one by its ID, then enroll.
+
+    The two requests are not atomic, so a failure of the second one is reported with the state it leaves behind.
+    """
+    name = module.params["name"]
+    metadata = module.params.get("metadata")
+    old_id = old.get("id")
+
+    if module.check_mode:
+        module.exit_json(
+            changed=True,
+            msg=f"Would have replaced TPM identity {name!r} (TPM ID {old_id}) with a new endorsement key "
+            "if not in check mode.",
+            **_outputs(tpm_id, {"name": name, "metadata": metadata}, registered=False),
+        )
+
+    client.tpm.delete_tpm(old_id)
+    try:
+        response = client.tpm.register_tpm(module.params["ek_pem"], name=name, metadata=metadata)
+    except Exception as e:
+        module.fail_json(
+            msg=(
+                f"TPM identity {name!r} (TPM ID {old_id}) was deleted, but enrolling the new endorsement key "
+                f"failed, so the host is currently not enrolled: {e}"
+            ),
+            tpm_id=tpm_id,
+        )
+
+    module.exit_json(
+        changed=True,
+        msg=f"TPM identity {name!r} re-enrolled successfully, replacing TPM ID {old_id}",
+        **_outputs(tpm_id, (response or {}).get("data") or {}),
+    )
+
+
 def ensure_tpm_present(module: AnsibleModule, client) -> None:
     name = module.params["name"]
     metadata = module.params.get("metadata")
@@ -262,6 +330,19 @@ def ensure_tpm_present(module: AnsibleModule, client) -> None:
         module.fail_json(msg=f"Invalid ek_pem: {e}")
 
     client.tpm.check_vault_version()
+
+    if module.params["force_reenroll"]:
+        # Vault never changes the EK of a record, so replacing it takes a delete. That is only safe when the new
+        # EK is not registered yet, because otherwise the enrollment would be rejected after the delete.
+        registered = client.tpm.read_tpm_by_id(tpm_id)
+        if registered:
+            if registered.get("name") != name and not update:
+                _fail_already_registered(module, tpm_id, registered)
+            update = update or registered.get("name") == name
+        else:
+            old = client.tpm.read_tpm(name)
+            if old:
+                _reenroll(module, client, tpm_id, old)
 
     if not update:
         # A plain create request. Vault rejects a registered EK or a name used by another TPM, and so does the module.
@@ -317,6 +398,7 @@ def main():
             name=dict(type="str", required=True),
             state=dict(type="str", choices=["present"], default="present"),
             update=dict(type="bool", default=False),
+            force_reenroll=dict(type="bool", default=False),
             ek_pem=dict(type="str", required=True),
             metadata=dict(type="dict"),
         )
