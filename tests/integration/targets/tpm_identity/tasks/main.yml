@@ -1036,6 +1036,8 @@
               - force_back is changed
               - force_back.tpm_id == tpm_identity_id_a
               - force_back.replaced_tpm_id == tpm_identity_id_b
+              - "force_back.replaced_metadata == {'team': 'replaced-hardware'}"
+              - force_back.replaced_disabled
               - "force_back.metadata == {'team': 'replaced-hardware'}"
               - force_back.disabled
               - force_back_records.results[1].json.data.name == tpm_identity_name

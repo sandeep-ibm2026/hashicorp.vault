@@ -450,6 +450,8 @@ def test_force_reenroll_replaces_the_record_holding_the_name(mock_module, client
     assert result["registered"] is True
     assert result["tpm_id"] == EK_ID
     assert result["replaced_tpm_id"] == OLD_ID
+    assert result["replaced_metadata"] == {}
+    assert result["replaced_disabled"] is False
     assert result["metadata"] == {"env": "prod"}
     assert result["msg"] == f"TPM identity 'host-1' re-enrolled successfully, replacing TPM ID {OLD_ID}"
 
@@ -795,6 +797,60 @@ def test_force_reenroll_fails_when_the_new_ek_was_registered_under_another_name_
     assert "registered as 'other-host'" in result["msg"]
     assert "not enrolled" not in result["msg"]
     assert result["replaced_tpm_id"] == OLD_ID
+
+
+@pytest.mark.parametrize(
+    "current, reread_error",
+    [
+        (None, None),
+        (_record(name="other-host"), None),
+        (_record(metadata={"env": "dev"}), None),
+        (None, VaultApiError("read failed", 500, [])),
+    ],
+    ids=["not-enrolled", "other-name", "other-metadata", "state-unknown"],
+)
+def test_force_reenroll_failure_returns_what_the_deleted_record_had(mock_module, client, current, reread_error):
+    # The old record is gone, so the failure output is the only copy that lets a playbook restore it.
+    _force(
+        mock_module,
+        client,
+        old=_record(tpm_id=OLD_ID, metadata={"env": "prod", "team": "platform"}, disabled=True),
+        metadata={"env": "prod"},
+    )
+    client.tpm.register_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.side_effect = [None, reread_error or current]
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["replaced_tpm_id"] == OLD_ID
+    # The old values are returned, not the ones the task asked for.
+    assert result["replaced_metadata"] == {"env": "prod", "team": "platform"}
+    assert result["replaced_disabled"] is True
+
+
+def test_force_reenroll_returns_what_the_replaced_record_had_when_another_run_enrolled_it(mock_module, client):
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID, metadata={"env": "prod"}, disabled=True))
+    client.tpm.register_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.side_effect = [None, _record(metadata={"env": "prod"}, disabled=True)]
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["replaced_tpm_id"] == OLD_ID
+    assert result["replaced_metadata"] == {"env": "prod"}
+    assert result["replaced_disabled"] is True
+
+
+def test_force_reenroll_check_mode_returns_what_the_replaced_record_has(mock_module, client):
+    mock_module.check_mode = True
+    _force(mock_module, client, old=_record(tpm_id=OLD_ID, metadata={"env": "prod"}, disabled=True))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    assert result["replaced_metadata"] == {"env": "prod"}
+    assert result["replaced_disabled"] is True
 
 
 def test_force_reenroll_reports_an_unknown_state_when_the_reread_fails(mock_module, client):

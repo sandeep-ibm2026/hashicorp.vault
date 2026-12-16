@@ -71,7 +71,10 @@ options:
         record is copied. If O(metadata) is given, it is used instead. A replaced record that was disabled stays
         disabled, so a host that was blocked is not enabled again by replacing its TPM.
       - Deleting a TPM identity also removes it from all TPM groups, and the module does not add the new record to
-        them again. The old TPM ID no longer exists afterwards. It is returned as RV(replaced_tpm_id).
+        them again. The old TPM ID no longer exists afterwards. It is returned as RV(replaced_tpm_id), together with
+        the metadata and the disabled flag that the old record had as RV(replaced_metadata) and
+        RV(replaced_disabled). They are also returned when the enrollment fails after the delete, so that the
+        record can be restored.
       - The delete and the enrollment are two separate requests to Vault and are not atomic. Before the delete the
         module checks that the token may delete the old record and enroll the new one, and fails without changing
         anything if it may not. If the enrollment still fails after the delete, the module reads the new TPM ID again
@@ -188,6 +191,22 @@ replaced_tpm_id:
   returned: when a TPM identity was replaced
   type: str
   sample: "sha256-0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9"
+replaced_metadata:
+  description:
+    - The metadata that the replaced TPM identity had.
+    - It is also returned when the enrollment failed after the delete. The record no longer exists in Vault then, so
+      this is the only copy that can be used to restore it.
+  returned: when a TPM identity was replaced
+  type: dict
+  sample:
+    env: "production"
+replaced_disabled:
+  description:
+    - Whether the replaced TPM identity was disabled.
+    - It is also returned when the enrollment failed after the delete, so that a disabled record can be disabled again.
+  returned: when a TPM identity was replaced
+  type: bool
+  sample: false
 msg:
   description: Human-readable result message.
   returned: always
@@ -359,10 +378,12 @@ def _check_reenroll_permissions(module, client, old_id):
             )
 
 
-def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, error):
+def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, replaced, error):
     """
     The enrollment failed after the delete. Read the new TPM ID again before saying whether the host is enrolled,
     because another run, or a request that timed out after Vault accepted it, may have enrolled it.
+
+    ``replaced`` holds what the deleted record had, so that every outcome tells the playbook how to restore it.
     """
     name = module.params["name"]
     try:
@@ -375,7 +396,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
                 f"enrolled: {read_error}"
             ),
             tpm_id=tpm_id,
-            replaced_tpm_id=old_id,
+            **replaced,
         )
 
     if not current:
@@ -385,7 +406,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
                 f"failed, so the host is currently not enrolled: {error}"
             ),
             tpm_id=tpm_id,
-            replaced_tpm_id=old_id,
+            **replaced,
         )
 
     if current.get("name") != name:
@@ -395,7 +416,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
                 f"{current.get('name')!r} (TPM ID {tpm_id}) instead, so nothing is enrolled under {name!r}: {error}"
             ),
             tpm_id=tpm_id,
-            replaced_tpm_id=old_id,
+            **replaced,
         )
 
     if (current.get("metadata") or {}) != (metadata or {}) or bool(current.get("disabled")) != disabled:
@@ -406,7 +427,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
                 f"again with update: true to set the intended values. The enrollment of this task failed: {error}"
             ),
             tpm_id=tpm_id,
-            replaced_tpm_id=old_id,
+            **replaced,
         )
 
     module.exit_json(
@@ -415,7 +436,7 @@ def _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metada
             f"TPM identity {name!r} is enrolled with the new endorsement key, replacing TPM ID {old_id}. "
             f"The enrollment sent by this task reported an error, but another request had created the record: {error}"
         ),
-        replaced_tpm_id=old_id,
+        **replaced,
         **_outputs(tpm_id, current),
     )
 
@@ -433,6 +454,12 @@ def _reenroll(module, client, tpm_id, old):
         metadata = old.get("metadata")
     disabled = bool(old.get("disabled"))
     old_id = old.get("id")
+    # What the deleted record had. It is returned so that a failed run can be repaired, because the record is gone.
+    replaced = dict(
+        replaced_tpm_id=old_id,
+        replaced_metadata=old.get("metadata") or {},
+        replaced_disabled=disabled,
+    )
 
     _check_reenroll_permissions(module, client, old_id)
 
@@ -441,7 +468,7 @@ def _reenroll(module, client, tpm_id, old):
             changed=True,
             msg=f"Would have replaced TPM identity {name!r} (TPM ID {old_id}) with a new endorsement key "
             "if not in check mode.",
-            replaced_tpm_id=old_id,
+            **replaced,
             **_outputs(tpm_id, {"name": name, "metadata": metadata, "disabled": disabled}, registered=False),
         )
 
@@ -449,7 +476,7 @@ def _reenroll(module, client, tpm_id, old):
     try:
         response = client.tpm.register_tpm(module.params["ek_pem"], name=name, metadata=metadata, disabled=disabled)
     except Exception as e:
-        _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, e)
+        _reenroll_outcome_after_failed_enroll(module, client, tpm_id, old_id, metadata, disabled, replaced, e)
 
     msg = f"TPM identity {name!r} re-enrolled successfully, replacing TPM ID {old_id}"
     if disabled:
@@ -457,7 +484,7 @@ def _reenroll(module, client, tpm_id, old):
     module.exit_json(
         changed=True,
         msg=msg,
-        replaced_tpm_id=old_id,
+        **replaced,
         **_outputs(tpm_id, (response or {}).get("data") or {}),
     )
 
