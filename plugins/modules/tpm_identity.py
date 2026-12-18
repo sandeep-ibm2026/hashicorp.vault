@@ -30,6 +30,10 @@ description:
   - With O(state=absent) the module removes the TPM identity that has the O(name), for example when a host is
     decommissioned. By default the record is disabled first and then deleted (O(disable_first)). The endorsement key is
     not needed.
+  - B(Warning:) with O(state=absent) and without O(ek_pem), the module removes whichever record has the O(name). It
+    cannot tell whether that record belongs to the host you mean. A misspelled name removes the record of another host
+    that has that name, and so does a name that was reused after the host it belonged to was replaced. Pass O(ek_pem)
+    whenever the endorsement key is still known, so that the module only removes the record of that key.
   - The EK of a TPM identity can never be changed.
   - For read-only operations, use M(hashicorp.vault.tpm_identity_info).
   - Requires Vault Enterprise 2.2.0 or later. Open Source Vault does not support TPM identities.
@@ -103,6 +107,9 @@ options:
       - When V(true), the record is disabled before it is deleted. The two steps are separate requests to Vault and are
         not atomic. If the delete fails, the record stays in Vault marked as disabled, so a host that is being
         decommissioned is not left enabled. Vault does not need the record to be disabled for the delete to succeed.
+      - A disabled record is not enabled again by running the task again, because that deletes it. The error message
+        names the host and the TPM ID of the record that is left disabled. To finish the removal, run the task again. To
+        keep the host, enable the record again, for example with C(vault write identity/tpm/id/<tpm_id> disabled=false).
       - When V(false), the record is deleted without being disabled. Use this when the token cannot update records, or
         when the hardware is already gone and nothing depends on the staged removal.
       - A record that is already disabled is not disabled again.
@@ -120,8 +127,9 @@ options:
       - A value that is not a V(PUBLIC KEY) PEM block fails before any request is sent to Vault.
       - Required with O(state=present).
       - Optional with O(state=absent). It is not needed to remove a record, because the record is found by O(name).
-        When it is given, the record is only removed if its TPM ID is the one of this key. Use it to make sure that a
-        wrong or reused O(name) cannot remove the record of another host.
+        Without it, the record that has the O(name) is removed, whichever host it belongs to.
+      - When it is given with O(state=absent), the record is only removed if its TPM ID is the one of this key. Use it
+        to make sure that a misspelled or reused O(name) cannot remove the record of another host.
     type: str
   metadata:
     description:
@@ -657,6 +665,10 @@ def _delete_failed(module, client, tpm_id, record, disabled, error):
         )
 
     if not current:
+        module.warn(
+            f"The delete request for TPM identity {name!r} (TPM ID {tpm_id}) reported an error, but the record is "
+            f"gone, so the task is reported as changed: {error}"
+        )
         module.exit_json(
             changed=True,
             msg=(

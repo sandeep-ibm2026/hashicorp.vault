@@ -1446,6 +1446,31 @@ def test_absent_delete_that_vault_applied_despite_an_error_is_a_success(mock_mod
     assert result["registered"] is False
     assert result["disabled"] is True
     assert "although the delete request reported an error: timeout" in result["msg"]
+    # The error must be visible in the normal playbook output, not only in msg of a changed task.
+    mock_module.warn.assert_called_once_with(
+        f"The delete request for TPM identity 'host-1' (TPM ID {EK_ID}) reported an error, but the record is gone, "
+        "so the task is reported as changed: timeout"
+    )
+
+
+def test_absent_warns_only_when_a_delete_error_was_swallowed(mock_module, client):
+    _absent(mock_module, client)
+
+    _, failed = _run(mock_module, client)
+
+    assert not failed
+    mock_module.warn.assert_not_called()
+
+
+def test_absent_does_not_warn_when_the_record_is_still_there_after_a_failed_delete(mock_module, client):
+    _absent(mock_module, client)
+    client.tpm.delete_tpm.side_effect = VaultApiError("boom", 500, [])
+    client.tpm.read_tpm_by_id.return_value = _record(disabled=True)
+
+    _, failed = _run(mock_module, client)
+
+    assert failed
+    mock_module.warn.assert_not_called()
 
 
 def test_absent_delete_failure_reports_an_unknown_state_when_the_reread_fails(mock_module, client):
@@ -1458,6 +1483,7 @@ def test_absent_delete_failure_reports_an_unknown_state_when_the_reread_fails(mo
     assert failed
     assert "it is not known whether the record still exists: connection reset" in result["msg"]
     assert result["tpm_id"] == EK_ID
+    mock_module.warn.assert_not_called()
 
 
 def test_absent_delete_permission_denied_is_reported_with_the_state_left_behind(mock_module, client):
