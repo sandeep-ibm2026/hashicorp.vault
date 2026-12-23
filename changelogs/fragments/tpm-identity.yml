@@ -10,4 +10,6 @@ minor_changes:
     ``name``, for example when a host is decommissioned. By default the record is disabled first and then deleted
     (``disable_first=true``), both by TPM ID, after checking that the token may do both. A name that has no record is
     not an error. ``ek_pem`` is only required for ``state=present``. If it is given with ``state=absent``, the record is
-    only removed when it has the TPM ID of that key.
+    only removed when it has the TPM ID of that key, and a key that is registered under another name is an error
+    instead of "already absent". With ``state=absent`` a ``name`` that Vault does not route, for example one with a
+    space, is rejected.

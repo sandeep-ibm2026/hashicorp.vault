@@ -1166,9 +1166,13 @@ def test_absent_without_the_needed_capability_changes_nothing(mock_module, clien
     result, failed = _run(mock_module, client)
 
     assert failed
-    assert result["msg"] == (
-        f"The token needs the {needed} capability on {ID_PATH} to remove a TPM identity, so nothing was changed."
+    message = f"The token needs the {needed} capability on {ID_PATH} to remove a TPM identity, so nothing was changed."
+    # The disable_first=false hint only helps when update is the only capability that is missing.
+    hint = (
+        " To remove the record without disabling it first, set disable_first=false. "
+        "The record is then not disabled before it is deleted."
     )
+    assert result["msg"] == message + (hint if granted == ["read", "delete"] else "")
     _no_writes(client)
 
 
@@ -1297,7 +1301,58 @@ def test_absent_with_ek_pem_is_idempotent_when_there_is_no_record(mock_module, c
 
     assert not failed
     assert result["changed"] is False
+    client.tpm.read_tpm_by_id.assert_called_once_with(EK_ID)
     _no_writes(client)
+
+
+def test_absent_with_ek_pem_registered_under_another_name_deletes_nothing(mock_module, client):
+    _absent(mock_module, client, ek_pem=EK_PEM, record=None)
+    client.tpm.read_tpm_by_id.return_value = _record(name="other-host")
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"] == (
+        f"No TPM identity is named 'host-1', but the endorsement key of ek_pem is registered as TPM ID {EK_ID} "
+        "under the name 'other-host', so nothing was deleted. Use that name, or check that name and ek_pem belong "
+        "to the same host."
+    )
+    assert result["tpm_id"] == EK_ID
+    _no_writes(client)
+
+
+def test_absent_without_ek_pem_does_not_look_up_by_id_when_there_is_no_record(mock_module, client):
+    _absent(mock_module, client, record=None)
+
+    _run(mock_module, client)
+
+    client.tpm.read_tpm_by_id.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["web 01", "web/01", "-web", "web-", ".web", "web.", "web\n", "", "höst"])
+def test_absent_with_a_name_vault_does_not_route_fails_locally(mock_module, client, name):
+    mock_module.params["name"] = name
+    _absent(mock_module, client)
+
+    result, failed = _run(mock_module, client)
+
+    assert failed
+    assert result["msg"].startswith(f"Invalid name {name!r}:")
+    assert result["msg"].endswith("Nothing was deleted.")
+    client.tpm.check_vault_version.assert_not_called()
+    client.tpm.read_tpm.assert_not_called()
+    _no_writes(client)
+
+
+@pytest.mark.parametrize("name", ["host-1", "web.01", "web_01", "_web", "a", "A-b.c_d", "01"])
+def test_absent_accepts_the_names_vault_routes(mock_module, client, name):
+    mock_module.params["name"] = name
+    _absent(mock_module, client, record=_record(name=name))
+
+    result, failed = _run(mock_module, client)
+
+    assert not failed
+    client.tpm.read_tpm.assert_called_once_with(name)
 
 
 def test_absent_with_whitespace_variant_of_ek_pem_matches(mock_module, client):

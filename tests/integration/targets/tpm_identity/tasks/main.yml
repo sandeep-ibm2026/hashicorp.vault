@@ -1278,6 +1278,58 @@
               - "'already absent' in absent_again.msg"
               - absent_again_check is not changed
 
+        # Vault does not route a name with a space, so the module has to refuse it instead of saying "already absent".
+        - name: Absent with a name Vault does not accept fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }} 01"
+            state: absent
+          register: absent_bad_name
+          ignore_errors: true
+
+        - name: Assert the invalid name was refused
+          ansible.builtin.assert:
+            that:
+              - absent_bad_name is failed
+              - "'Invalid name' in absent_bad_name.msg"
+              - "'Nothing was deleted' in absent_bad_name.msg"
+
+        - name: Enroll key B under another name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}-other"
+            ek_pem: "{{ tpm_identity_pem_b }}"
+
+        # The name has no record, but the key is registered, so the host is not absent.
+        - name: Absent with an EK that is registered under another name fails
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}"
+            state: absent
+            ek_pem: "{{ tpm_identity_pem_b }}"
+          register: absent_other_name
+          ignore_errors: true
+
+        - name: Read the record after the refused run
+          ansible.builtin.uri:
+            url: "{{ tpm_identity_api }}/id/{{ tpm_identity_id_b }}"
+            method: GET
+            headers: "{{ tpm_headers }}"
+            status_code: [200]
+          register: absent_after_other_name
+
+        - name: Assert the record under the other name was refused and is untouched
+          ansible.builtin.assert:
+            that:
+              - absent_other_name is failed
+              - "'registered as TPM ID' in absent_other_name.msg"
+              - "'nothing was deleted' in absent_other_name.msg"
+              - absent_other_name.tpm_id == tpm_identity_id_b
+              - absent_after_other_name.json.data.name == tpm_identity_absent_name ~ '-other'
+
+        - name: Remove the record under the other name
+          hashicorp.vault.tpm_identity:
+            name: "{{ tpm_identity_absent_name }}-other"
+            state: absent
+            ek_pem: "{{ tpm_identity_pem_b }}"
+
         - name: Enroll key B again for the disable_first false run
           hashicorp.vault.tpm_identity:
             name: "{{ tpm_identity_absent_name }}"
@@ -1399,6 +1451,7 @@
                   - absent_no_update is failed
                   - "'needs the update capability on identity/tpm/id/' in absent_no_update.msg"
                   - "'nothing was changed' in absent_no_update.msg"
+                  - "'disable_first=false' in absent_no_update.msg"
                   - not absent_after_no_update.json.data.disabled
 
             - name: Remove the record with the same token and disable_first false

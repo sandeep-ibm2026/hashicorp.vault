@@ -34,6 +34,10 @@ description:
     cannot tell whether that record belongs to the host you mean. A misspelled name removes the record of another host
     that has that name, and so does a name that was reused after the host it belonged to was replaced. Pass O(ek_pem)
     whenever the endorsement key is still known, so that the module only removes the record of that key.
+  - Removing a TPM identity does not revoke the tokens that the host already received. They stay valid until they
+    expire or are revoked, for example by their accessor or by the auth method that issued them.
+  - Roles that list the TPM ID keep it after the record is deleted. If the same hardware is enrolled again it gets the
+    same TPM ID, and so the access of those roles back. Remove the TPM ID from the roles when the hardware is retired.
   - The EK of a TPM identity can never be changed.
   - For read-only operations, use M(hashicorp.vault.tpm_identity_info).
   - Requires Vault Enterprise 2.2.0 or later. Open Source Vault does not support TPM identities.
@@ -50,6 +54,8 @@ options:
       - V(present) enrolls the TPM identity.
       - V(absent) removes the TPM identity that has the O(name). It is not an error if there is none, so the task
         can be repeated. Vault also removes the TPM from all TPM groups when the record is deleted.
+      - With V(absent) the O(name) must only contain letters, digits, C(_), C(.) and C(-), and must start and end with
+        a letter, digit or C(_), because Vault does not route other names. The module fails for any other name.
       - O(update), O(force_reenroll) and O(metadata) have no effect with V(absent).
     type: str
     choices: [present, absent]
@@ -107,16 +113,19 @@ options:
       - When V(true), the record is disabled before it is deleted. The two steps are separate requests to Vault and are
         not atomic. If the delete fails, the record stays in Vault marked as disabled, so a host that is being
         decommissioned is not left enabled. Vault does not need the record to be disabled for the delete to succeed.
+      - Both steps run in the same task, one right after the other. There is no waiting period between them, and the
+        module cannot only disable a record and leave it for a later run.
       - A disabled record is not enabled again by running the task again, because that deletes it. The error message
         names the host and the TPM ID of the record that is left disabled. To finish the removal, run the task again. To
         keep the host, enable the record again, for example with C(vault write identity/tpm/id/<tpm_id> disabled=false).
       - When V(false), the record is deleted without being disabled. Use this when the token cannot update records, or
         when the hardware is already gone and nothing depends on the staged removal.
       - A record that is already disabled is not disabled again.
-      - The token needs C(read) on C(identity/tpm/name/*) and C(delete) on C(identity/tpm/id/*). With V(true) it also
-        needs C(update) on C(identity/tpm/id/*) and on C(sys/capabilities-self). The last one is part of the Vault
-        default policy. The module checks this before it changes anything, so that a missing capability cannot leave a
-        record disabled but not deleted.
+      - The token needs C(read) on C(identity/tpm/name/*) and C(identity/tpm/id/*), and C(delete) on
+        C(identity/tpm/id/*). The module reads by ID to check an O(ek_pem) that has no record under the O(name), and to
+        report what is left when a delete fails. With V(true) the token also needs C(update) on C(identity/tpm/id/*)
+        and on C(sys/capabilities-self). The last one is part of the Vault default policy. The module checks this
+        before it changes anything, so that a missing capability cannot leave a record disabled but not deleted.
     type: bool
     default: true
   ek_pem:
@@ -130,6 +139,9 @@ options:
         Without it, the record that has the O(name) is removed, whichever host it belongs to.
       - When it is given with O(state=absent), the record is only removed if its TPM ID is the one of this key. Use it
         to make sure that a misspelled or reused O(name) cannot remove the record of another host.
+      - When it is given with O(state=absent) and no record has the O(name), the module also looks up the TPM ID of the
+        key. If the key is registered under another name, the module fails and deletes nothing, so that "already
+        absent" is only reported when the key is not registered at all.
     type: str
   metadata:
     description:
@@ -293,6 +305,7 @@ disabled:
 '''
 
 import copy
+import re
 
 from ansible.module_utils.basic import AnsibleModule
 
@@ -306,6 +319,9 @@ from ansible_collections.hashicorp.vault.plugins.module_utils.vault_exceptions i
     VaultSecretNotFoundError,
 )
 from ansible_collections.hashicorp.vault.plugins.module_utils.vault_tpm import compute_tpm_id
+
+# The names that Vault accepts in the URL path identity/tpm/name/:name. Anything else gets a 404 from Vault's router.
+_VALID_NAME_RE = re.compile(r"\w(?:[\w.-]*\w)?", re.ASCII)
 
 # Error texts returned by Vault on POST /identity/tpm. They are matched on the text, not the status code.
 _ALREADY_EXISTS = "tpm record already exists for given tpm_ek_public_key"
@@ -411,13 +427,19 @@ def _preview_create(module, client, tpm_id):
     return existing
 
 
-def _check_permissions(module, client, required, option, purpose, untouched):
+def _has_capability(granted, needed):
+    return "deny" not in granted and ("root" in granted or needed in granted)
+
+
+def _check_permissions(module, client, required, option, purpose, untouched, update_hint=None):
     """
     Fail before the first write if the token may not do every write that the operation consists of.
 
     ``required`` is a list of ``(path, capability)`` pairs. Vault's ACL has no capability for a POST other than
     ``update``, and a path can need more than one. When the capabilities cannot be read, nothing is written either,
     because a sequence of writes that stops half way leaves the record in a state the operator did not ask for.
+
+    ``update_hint`` is added to the message when the update capability is the only one that is missing.
     """
     paths = list(dict.fromkeys(path for path, _ in required))
     try:
@@ -431,11 +453,14 @@ def _check_permissions(module, client, required, option, purpose, untouched):
         )
 
     for path, needed in required:
-        granted = capabilities.get(path) or []
-        if "deny" in granted or not ("root" in granted or needed in granted):
-            module.fail_json(
-                msg=f"The token needs the {needed} capability on {path} to {purpose}, so nothing was {untouched}."
+        if not _has_capability(capabilities.get(path) or [], needed):
+            msg = f"The token needs the {needed} capability on {path} to {purpose}, so nothing was {untouched}."
+            only_missing = all(
+                _has_capability(capabilities.get(p) or [], c) for p, c in required if (p, c) != (path, needed)
             )
+            if update_hint and needed == "update" and only_missing:
+                msg = f"{msg} {update_hint}"
+            module.fail_json(msg=msg)
 
 
 def _check_reenroll_permissions(module, client, old_id):
@@ -725,6 +750,15 @@ def ensure_tpm_absent(module: AnsibleModule, client) -> None:
     name = module.params["name"]
     ek_pem = module.params.get("ek_pem")
 
+    # Vault answers 404 for a name it does not route, which would be reported as "already absent".
+    if not _VALID_NAME_RE.fullmatch(name):
+        module.fail_json(
+            msg=(
+                f"Invalid name {name!r}: Vault accepts only letters, digits, '_', '.' and '-' in a TPM identity name, "
+                "and it must start and end with a letter, digit or '_'. Nothing was deleted."
+            )
+        )
+
     expected_id = None
     if ek_pem is not None:
         try:
@@ -736,6 +770,18 @@ def ensure_tpm_absent(module: AnsibleModule, client) -> None:
 
     record = client.tpm.read_tpm(name)
     if not record:
+        if expected_id is not None:
+            # The key may be registered under another name, so "already absent" would be wrong.
+            other = client.tpm.read_tpm_by_id(expected_id)
+            if other:
+                module.fail_json(
+                    msg=(
+                        f"No TPM identity is named {name!r}, but the endorsement key of ek_pem is registered as TPM ID "
+                        f"{expected_id} under the name {other.get('name')!r}, so nothing was deleted. Use that name, "
+                        "or check that name and ek_pem belong to the same host."
+                    ),
+                    tpm_id=expected_id,
+                )
         _already_absent(module)
 
     tpm_id = record.get("id")
@@ -751,7 +797,11 @@ def ensure_tpm_absent(module: AnsibleModule, client) -> None:
     if module.params["disable_first"] and not record.get("disabled"):
         # Two writes follow, and Vault cannot undo the first when the second is refused. Check both up front.
         required = [(f"identity/tpm/id/{tpm_id}", "update"), (f"identity/tpm/id/{tpm_id}", "delete")]
-        _check_permissions(module, client, required, "disable_first", "remove a TPM identity", "changed")
+        hint = (
+            "To remove the record without disabling it first, set disable_first=false. "
+            "The record is then not disabled before it is deleted."
+        )
+        _check_permissions(module, client, required, "disable_first", "remove a TPM identity", "changed", hint)
 
     if module.check_mode:
         module.exit_json(
